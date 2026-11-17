@@ -16,5 +16,13 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 echo.
-echo HOAN THANH ca 2 file.
+echo Dang chay doi_chieu_tonkho.py...
+python doi_chieu_tonkho.py
+if %errorlevel% neq 0 (
+    echo LOI: doi_chieu_tonkho.py that bai!
+    pause
+    exit /b 1
+)
+echo.
+echo HOAN THANH ca 3 file.
 pause
