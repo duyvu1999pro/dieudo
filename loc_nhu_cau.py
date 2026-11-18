@@ -276,7 +276,7 @@ def main():
     parser.add_argument('--input', type=Path, default=script_dir / 'tonkhocuahang.xlsx', help='Mặc định: tonkhocuahang.xlsx cùng thư mục với code')
     parser.add_argument('--output', type=Path, default=script_dir / 'nhu_cau_nhap.xlsx', help='Mặc định: nhu_cau_nhap.xlsx cùng thư mục với code')
     parser.add_argument('--sheet', default='Tồn kho cửa hàng')
-    parser.add_argument('--days', type=float, default=5, help='Ngưỡng ngày, mặc định 5')
+    parser.add_argument('--days', type=float, default=3, help='Ngưỡng ngày, mặc định 3')
     parser.add_argument('--inclusive', action='store_true', help='Dùng <= thay vì <')
     parser.add_argument('--khach', type=Path, default=script_dir / 'khach.xlsx', help='Mặc định: khach.xlsx cùng thư mục với code')
     args = parser.parse_args()
