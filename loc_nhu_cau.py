@@ -1,6 +1,13 @@
 
 """Lọc số ngày bán được < ngưỡng, xuất khả năng nhập max.
 
+Nhu cầu chính (sheet 'Nhu cau nhap'): mặt hàng còn < ngưỡng ngày (mặc định 3).
+Nhu cầu phụ (sheet 'Nhu cau phu'), chỉ dùng để lấp ngăn trống:
+  - mặt hàng còn từ ngưỡng đến < ngưỡng phụ (mặc định 3-7 ngày);
+  - hoặc mặt hàng chưa tới ngưỡng nhưng cùng cửa hàng đã có nhu cầu chính
+    (đổ thêm cùng chuyến), bất kể số ngày.
+  Số lượng = khả năng nhập max (> 0). Chi tiết lý do ở sheet 'Chi tiet nhu cau phu'.
+
 Cài đặt: python -m pip install openpyxl
 Đặt tonkhocuahang.xlsx cùng thư mục với code.
 Chạy: python loc_nhu_cau.py
@@ -59,7 +66,7 @@ def pickup_point_code(store):
     return text
 
 
-def filter_rows(path, sheet_name, days, inclusive=False):
+def filter_rows(path, sheet_name, days, inclusive=False, days_phu=7.0):
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
         if sheet_name not in wb.sheetnames:
@@ -77,6 +84,7 @@ def filter_rows(path, sheet_name, days, inclusive=False):
         store = None
         seen = set()
         matched = 0
+        candidates = []  # mặt hàng chưa tới ngưỡng chính: xét làm nhu cầu phụ
         for row_no, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), 2):
             row = list(row) + [None] * max(0, 14-len(row))
             if row[0] is not None and str(row[0]).strip():
@@ -107,6 +115,7 @@ def filter_rows(path, sheet_name, days, inclusive=False):
             store_days.setdefault(store, [None]*4)[CODES.index(code)] = remaining
             qualifies = remaining <= days if inclusive else remaining < days
             if not qualifies:
+                candidates.append((row_no, store, row[3], code, remaining, row[10]))
                 continue
             maximum = row[10]
             if not numeric(maximum):
@@ -123,7 +132,32 @@ def filter_rows(path, sheet_name, days, inclusive=False):
         for store, values in groups.items():
             values[4:8] = store_days[store]
             values[8:12] = store_sales[store]
-        return groups, issues, matched
+        # Nhu cầu phụ: 3-7 ngày, hoặc cùng cửa hàng đã có nhu cầu chính.
+        phu = OrderedDict()
+        phu_detail = []
+        for row_no, store, name, code, remaining, maximum in candidates:
+            same_store = store in groups and groups[store][CODES.index(code)] is None
+            in_window = remaining < days_phu
+            if not (same_store or in_window):
+                continue
+            if not numeric(maximum):
+                issues.append((row_no, store, name, f'Nhu cầu phụ: khả năng nhập max không hợp lệ {maximum!r}. Bỏ qua.'))
+                continue
+            if maximum <= 0:
+                continue  # bồn đầy, không đổ thêm được
+            if same_store and in_window:
+                reason = f'Còn {days:g}-{days_phu:g} ngày; cùng cửa hàng có nhu cầu chính'
+            elif same_store:
+                reason = 'Đổ thêm cùng cửa hàng có nhu cầu chính'
+            else:
+                reason = f'Còn {days:g}-{days_phu:g} ngày'
+            values = phu.setdefault(store, [None]*12)
+            values[CODES.index(code)] = maximum
+            values[4:8] = store_days[store]
+            values[8:12] = store_sales[store]
+            phu_detail.append((pickup_point_code(store), store, code, LABELS[CODES.index(code)],
+                               remaining, maximum, reason))
+        return groups, issues, matched, phu, phu_detail
     finally:
         wb.close()
 
@@ -154,14 +188,18 @@ def load_khach(path):
         wb.close()
 
 
-def export_result(output, groups, issues, khach_rows=None):
+def export_result(output, groups, issues, khach_rows=None, phu=None, phu_detail=None):
     # Mỗi cửa hàng lấy số ngày thấp nhất trong các mặt hàng đã lọc.
     # Bỏ qua ô trống; số ngày bằng nhau giữ thứ tự nguồn, thiếu số ngày xếp cuối.
-    groups = OrderedDict(sorted(
-        groups.items(),
-        key=lambda item: min((value for value in item[1][4:8] if numeric(value)),
-                             default=math.inf),
-    ))
+    def min_days(item):
+        return min((value for value in item[1][4:8] if numeric(value)), default=math.inf)
+    groups = OrderedDict(sorted(groups.items(), key=min_days))
+    phu = OrderedDict(sorted((phu or {}).items(), key=min_days))
+    phu_detail = sorted(phu_detail or [], key=lambda r: (r[4], r[0], r[2]))
+    # Tab ngày/lượng bán: cửa hàng chính trước, rồi cửa hàng chỉ có nhu cầu phụ.
+    all_stores = OrderedDict(groups)
+    for store, values in phu.items():
+        all_stores.setdefault(store, values)
     wb = Workbook()
     ws = wb.active
     ws.title = 'Nhu cau nhap'
@@ -176,23 +214,29 @@ def export_result(output, groups, issues, khach_rows=None):
         ws.append(row_data)
     thin = Side(style='thin', color='000000')
     dotted = Side(style='dotted', color='999999')
-    for row in ws:
-        for cell in row:
-            cell.font = Font(name='Times New Roman', size=13, bold=True, italic=cell.column == 5 and cell.row > 2)
-            cell.alignment = Alignment(vertical='center', horizontal='center' if cell.row <= 2 else ('left' if cell.column == 5 else 'right'), wrap_text=cell.row <= 2)
-            cell.border = Border(left=thin, right=thin, top=thin if cell.row <= 2 else dotted, bottom=thin if cell.row <= 2 else dotted)
-            if cell.row > 2 and cell.column != 5:
-                cell.number_format = '0.###'
-        ws.row_dimensions[row[0].row].height = 42 if row[0].row == 2 else 25
-    for col in 'ABCD':
-        ws.column_dimensions[col].width = 19
-    ws.column_dimensions['E'].width = 56
-    ws.freeze_panes = 'A3'
-    ws.sheet_view.showGridLines = False
+    phu_sheet = wb.create_sheet('Nhu cau phu')
+    phu_sheet.append([*CODES, None])
+    phu_sheet.append([*LABELS, 'Điểm nhận hàng'])
+    for store, amounts in phu.items():
+        phu_sheet.append([*amounts[:4], pickup_point_code(store)])
+    for sheet in (ws, phu_sheet):
+        for row in sheet:
+            for cell in row:
+                cell.font = Font(name='Times New Roman', size=13, bold=True, italic=cell.column == 5 and cell.row > 2)
+                cell.alignment = Alignment(vertical='center', horizontal='center' if cell.row <= 2 else ('left' if cell.column == 5 else 'right'), wrap_text=cell.row <= 2)
+                cell.border = Border(left=thin, right=thin, top=thin if cell.row <= 2 else dotted, bottom=thin if cell.row <= 2 else dotted)
+                if cell.row > 2 and cell.column != 5:
+                    cell.number_format = '0.###'
+            sheet.row_dimensions[row[0].row].height = 42 if row[0].row == 2 else 25
+        for col in 'ABCD':
+            sheet.column_dimensions[col].width = 19
+        sheet.column_dimensions['E'].width = 56
+        sheet.freeze_panes = 'A3'
+        sheet.sheet_view.showGridLines = False
     day_sheet = wb.create_sheet('So ngay ban duoc')
     day_sheet.append(['Mã cửa hàng', 'Tên cửa hàng',
                       *(f'{label} ({code}) - ngày' for code, label in zip(CODES, LABELS))])
-    for store, values in groups.items():
+    for store, values in all_stores.items():
         day_sheet.append([pickup_point_code(store), store, *values[4:8]])
     for row in day_sheet:
         for cell in row:
@@ -212,7 +256,7 @@ def export_result(output, groups, issues, khach_rows=None):
     sales_sheet = wb.create_sheet('Luong ban moi ngay')
     sales_sheet.append(['Mã cửa hàng', 'Tên cửa hàng',
                         *(f'{label} ({code}) - lít/ngày' for code, label in zip(CODES, LABELS))])
-    for store, values in groups.items():
+    for store, values in all_stores.items():
         sales_sheet.append([pickup_point_code(store), store, *values[8:12]])
     for row in sales_sheet:
         for cell in row:
@@ -229,6 +273,27 @@ def export_result(output, groups, issues, khach_rows=None):
     sales_sheet.freeze_panes = 'C2'
     sales_sheet.auto_filter.ref = sales_sheet.dimensions
     sales_sheet.sheet_view.showGridLines = False
+    detail = wb.create_sheet('Chi tiet nhu cau phu')
+    detail.append(['Mã cửa hàng', 'Tên cửa hàng', 'Mã hàng', 'Mặt hàng', 'Số ngày bán được',
+                   'Khả năng nhập max (lít)', 'Lý do vào nhu cầu phụ'])
+    for item in phu_detail:
+        detail.append(list(item))
+    for row in detail:
+        for cell in row:
+            cell.font = Font(name='Times New Roman', size=12, bold=cell.row == 1)
+            cell.alignment = Alignment(vertical='center', horizontal='right' if cell.column in (5, 6) and cell.row > 1 else 'left',
+                                       wrap_text=cell.row == 1 or cell.column in (2, 7))
+            cell.border = Border(left=thin, right=thin, top=thin if cell.row == 1 else dotted,
+                                 bottom=thin if cell.row == 1 else dotted)
+            if cell.row > 1 and cell.column == 5:
+                cell.number_format = '0.00'
+            if cell.row > 1 and cell.column == 6:
+                cell.number_format = '#,##0'
+    for col, width in zip('ABCDEFG', (14, 48, 12, 18, 16, 20, 46)):
+        detail.column_dimensions[col].width = width
+    detail.freeze_panes = 'C2'
+    detail.auto_filter.ref = detail.dimensions
+    detail.sheet_view.showGridLines = False
     if issues:
         check = wb.create_sheet('Du lieu can kiem tra')
         check.append(['Dòng nguồn', 'Cửa hàng', 'Mặt hàng', 'Vấn đề'])
@@ -254,14 +319,18 @@ def export_result(output, groups, issues, khach_rows=None):
             return a == b
         if len(actual) != len(expected) or any(len(x) != len(y) or not all(equal(a, b) for a, b in zip(x, y)) for x, y in zip(actual, expected)):
             raise ValueError('Kết quả lưu không khớp dữ liệu đã lọc.')
+        actual_phu = list(saved['Nhu cau phu'].iter_rows(min_row=3, values_only=True))
+        expected_phu = [tuple([*amounts[:4], pickup_point_code(store)]) for store, amounts in phu.items()]
+        if len(actual_phu) != len(expected_phu) or any(len(x) != len(y) or not all(equal(a, b) for a, b in zip(x, y)) for x, y in zip(actual_phu, expected_phu)):
+            raise ValueError('Nhu cầu phụ lưu không khớp dữ liệu đã lọc.')
         actual_days = list(saved['So ngay ban duoc'].iter_rows(min_row=2, values_only=True))
-        expected_days = [tuple([pickup_point_code(store), store, *values[4:8]]) for store, values in groups.items()]
+        expected_days = [tuple([pickup_point_code(store), store, *values[4:8]]) for store, values in all_stores.items()]
         if (len(actual_days) != len(expected_days)
                 or any(len(x) != len(y) or not all(equal(a, b) for a, b in zip(x, y))
                        for x, y in zip(actual_days, expected_days))):
             raise ValueError('Số ngày bán được lưu không khớp nguồn.')
         actual_sales = list(saved['Luong ban moi ngay'].iter_rows(min_row=2, values_only=True))
-        expected_sales = [tuple([pickup_point_code(store), store, *values[8:12]]) for store, values in groups.items()]
+        expected_sales = [tuple([pickup_point_code(store), store, *values[8:12]]) for store, values in all_stores.items()]
         if (len(actual_sales) != len(expected_sales)
                 or any(len(x) != len(y) or not all(equal(a, b) for a, b in zip(x, y))
                        for x, y in zip(actual_sales, expected_sales))):
@@ -278,21 +347,29 @@ def main():
     parser.add_argument('--sheet', default='Tồn kho cửa hàng')
     parser.add_argument('--days', type=float, default=3, help='Ngưỡng ngày, mặc định 3')
     parser.add_argument('--inclusive', action='store_true', help='Dùng <= thay vì <')
+    parser.add_argument('--days-phu', type=float, default=7, help='Ngưỡng ngày nhu cầu phụ (từ --days đến < giá trị này), mặc định 7')
     parser.add_argument('--khach', type=Path, default=script_dir / 'khach.xlsx', help='Mặc định: khach.xlsx cùng thư mục với code')
     args = parser.parse_args()
     if not math.isfinite(args.days) or args.days < 0:
         parser.error('--days phải là số không âm, hữu hạn.')
+    if not math.isfinite(args.days_phu) or args.days_phu < args.days:
+        parser.error('--days-phu phải là số hữu hạn, không nhỏ hơn --days.')
     if args.input.resolve() == args.output.resolve():
         parser.error('File đầu ra phải khác file nguồn.')
     try:
-        groups, issues, matched = filter_rows(args.input, args.sheet, args.days, args.inclusive)
+        groups, issues, matched, phu, phu_detail = filter_rows(args.input, args.sheet, args.days, args.inclusive, args.days_phu)
         khach_rows = load_khach(args.khach)
-        export_result(args.output, groups, issues, khach_rows)
+        export_result(args.output, groups, issues, khach_rows, phu, phu_detail)
     except (ValueError, OSError, KeyError) as error:
         print(f'LỖI: {error}', file=sys.stderr)
         return 1
     sign = '<=' if args.inclusive else '<'
     print(f'Đã lọc {sign} {args.days:g} ngày: {len(groups)} cửa hàng, {matched} mặt hàng.')
+    same = sum(1 for r in phu_detail if 'cùng cửa hàng' in r[6])
+    print(f'Nhu cầu phụ: {len(phu)} cửa hàng, {len(phu_detail)} mặt hàng '
+          f'({len(phu_detail)-same} mặt hàng còn {args.days:g}-{args.days_phu:g} ngày, '
+          f'{same} mặt hàng đổ thêm cùng cửa hàng chính), '
+          f'tổng {sum(r[5] for r in phu_detail):,.0f} lít.'.replace(',', '.'))
     if khach_rows:
         print(f'Đã gắn {len(khach_rows)} dòng khách hàng từ {args.khach.name}.')
     print(f'File kết quả: {args.output}')
