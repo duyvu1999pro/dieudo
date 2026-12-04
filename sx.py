@@ -5,7 +5,7 @@ Tang toc cac buoc sau: dung thu muc solver_lib kem theo, hoac pip install ortool
 Chay: python sx.py
 Ngan sach mac dinh 360 giay; luu nghiem hop le de xuat khi bo giai het gio.
 
-Toi uu: tong lit -> lit nhu cau chinh -> khach -> lai xe -> khu vuc -> ngay thap nhat -> ngay cao nhat -> diem -> it chuyen ghep 3 -> km -> lan giao.
+Toi uu (mac dinh): tong lit -> khach -> lai xe -> lit nhu cau chinh -> khu vuc -> ngay thap nhat -> ngay cao nhat -> diem -> it chuyen ghep 3 -> km -> lan giao.
 Ngay cua hang doc tu tab So ngay ban duoc trong nhu_cau_nhap.xlsx; khach quy uoc 0 ngay.
 Khong khoa ba luot; khu vuc la uu tien mem.
 GHI CHU: Khong tu suy dien ma khach hang, ma cua hang, cu ly, dung tich,
@@ -166,6 +166,32 @@ def _chuoi(x):
     if isinstance(x, float) and x.is_integer():
         return str(int(x))
     return str(x).strip()
+
+def _trang_thai(text):
+    """Mot dong trang thai ghi de tai cho (\\r), khong lam dai man hinh cmd."""
+    print('\r' + text[:78].ljust(78) + ('' if text else '\r'), end='', flush=True)
+
+
+def _bao_cao(data, info=None, log=None):
+    """Tien trinh toi uu gui trang thai (vai dong + gio bat dau buoc) cho tien trinh chinh qua file nho."""
+    path = data.get('status_path')
+    if not path:
+        if log:
+            _trang_thai(''); print(log, flush=True)
+        if info:
+            _trang_thai(info['lines'][0])
+        return
+    status = data.setdefault('_status', {'lines': [], 'step_started': None, 'log': []})
+    if log:
+        status['log'].append(log)
+    if info:
+        status.update(info)
+    try:
+        Path(path+'.tmp').write_text(json.dumps(status, ensure_ascii=False), encoding='utf-8')
+        os.replace(path+'.tmp', path)
+    except OSError:
+        pass
+
 
 def _so(x, where, positive=True):
     try:
@@ -536,9 +562,6 @@ def duoc_ghep_nhom(points, data):
     points = set(points)
     return len(points) <= 1 or any(points <= group for group in data['nhom_ghep'])
 
-
-def duoc_ghep(a, b, data):
-    return any(a in group and b in group for group in data['nhom_ghep'])
 
 def tim_to_hop_ngan(xe, need, ngan_da_dung=frozenset()):
     """Return every positive full-compartment subset not exceeding demand."""
@@ -1297,9 +1320,7 @@ def _ghi_bang_dieu_do(selected, data, source_date, plans=None):
     book.close()
 
 def _max_ly_thuyet(data):
-    """Gia tri max ly thuyet cho 4 tieu chi dau tu du lieu dau vao."""
-    if data.get('nhu_cau_phu_ids'):
-        data = dict(data, nhu_cau=[n for n in data['nhu_cau'] if n.ma_nhu_cau not in data['nhu_cau_phu_ids']])
+    """Gia tri max ly thuyet cho 4 tieu chi dau; tinh ca diem nhu cau phu nhu ket qua."""
     trips = data['chuyen']
     points_with_demand = {n.ma_diem_den.upper() for n in data['nhu_cau']}
     # TC1: nhu cau khach co it nhat 1 phuong an xep duoc
@@ -1325,10 +1346,8 @@ def _max_ly_thuyet(data):
                     and any(kho_duoc_cap(t.kho, n) and duoc_giao_diem(t.bien_so, n.ma_diem_den, t.lai_xe, data)
                             for n in data['nhu_cau'] if n.ma_diem_den.upper() == point))
         tc2 += min(count, 2)
-    # TC3: tong lit
-    if 'trip_liter_ub' not in data:
-        data['trip_liter_ub'] = _gioi_han_lit_tung_chuyen(data)
-    tc3 = int(round(sum(data['trip_liter_ub'].values())))
+    # TC3: tong dung tich moi chuyen trong PTS (ty le toi uu moi so voi muc giao duoc that su)
+    tc3 = sum(sum(data['xe'][t.bien_so].cac_ngan.values()) for t in trips)
     # TC4: diem giao dung khu vuc uu tien (max 2/diem)
     tc4 = 0
     for point in points_with_demand:
@@ -1545,9 +1564,6 @@ def _ghi_nhu_cau_con_lai(book, selected, data, plans):
     sheet.page_setup.fitToHeight = 0
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
 
-def xuat_ket_qua(selected, data, plans=None):
-    OUT.mkdir(parents=True, exist_ok=True)
-    _ghi_bang_dieu_do(selected, data, data.get('ngay_dieu_do'), plans)
 
 def _dem_lai_xe_dung_khu_vuc(selected, data):
     """Dem moi lai xe mot lan khi co it nhat mot diem giao dung khu vuc uu tien."""
@@ -1999,31 +2015,6 @@ def _gioi_han_lit_tung_chuyen(data):
     return result
 
 
-def _gioi_han_lit_khi_du_khach(data, independent):
-    """Can tren hop le neu tat ca nhu cau khach deu da duoc uu tien phuc vu."""
-    upper = sum(independent.values())
-    active_points = {n.ma_diem_den for n in data['nhu_cau']}
-    by_point = defaultdict(list)
-    for need in data['nhu_cau']:
-        by_point[need.ma_diem_den].append(need)
-    for point, needs in by_point.items():
-        if point.upper().startswith('CH'):
-            continue
-        if any(point in g and (g & active_points) - {point} for g in data['nhom_ghep']):
-            continue
-        possible = []
-        for trip in data['chuyen']:
-            xe = data['xe'][trip.bien_so]
-            options = _phuong_an_cuc_bo(trip, xe, needs, data, bo_qua_khu_vuc=True)
-            dedicated = max((p.tong_san_luong for p in options), default=0)
-            if dedicated:
-                key = (trip.bien_so, trip.so_chuyen)
-                possible.append(sum(independent.values()) - independent[key] + dedicated)
-        if possible:
-            upper = min(upper, max(possible))
-    return upper
-
-
 COT_KHOA = 15  # cot O tab CHI_TIET: danh dau x de khoa chuyen
 
 
@@ -2243,7 +2234,7 @@ def _ap_khoa_vao_mo_hinh(model, data):
                 model['varhi'][j] = 0
 
 
-def _goi_bo_giai(model, objective, maximize, seconds, seed=None, bounds=None, partial=None):
+def _goi_bo_giai(model, objective, maximize, seconds, seed=None, bounds=None, partial=None, gap=0.0):
     """HiGHS co khoi tao khi runtime ho tro; SciPy milp la duong du phong."""
     lower, upper = bounds or (model['varlo'], model['varhi'])
     cost = -objective if maximize else objective
@@ -2255,7 +2246,7 @@ def _goi_bo_giai(model, objective, maximize, seconds, seed=None, bounds=None, pa
             h = cache[1] if reuse else _highs_core._Highs()
             h.setOptionValue('output_flag', False)
             h.setOptionValue('time_limit', float(seconds))
-            h.setOptionValue('mip_rel_gap', 0.0)
+            h.setOptionValue('mip_rel_gap', float(gap))
             if reuse:
                 indices = np.arange(model['size'], dtype=np.int32)
                 updates = (h.changeColsCost(model['size'], indices, cost),
@@ -2294,92 +2285,15 @@ def _goi_bo_giai(model, objective, maximize, seconds, seed=None, bounds=None, pa
             print(f'Bo giai khoi tao khong san sang; dung scipy.milp ({type(error).__name__}).', flush=True)
     result = milp(cost, integrality=model['integral'], bounds=Bounds(lower, upper),
                   constraints=LinearConstraint(model['A'], model['lo'], model['hi']),
-                  options={'time_limit': max(.01, seconds), 'mip_rel_gap': 0.0})
+                  options={'time_limit': max(.01, seconds), 'mip_rel_gap': float(gap)})
     return {'x': result.x, 'optimal': result.status == 0, 'status': str(result.message),
             'gap': float(getattr(result, 'mip_gap', np.inf)),
             'bound': float(getattr(result, 'mip_dual_bound', np.nan))}
 
 
-def _sua_to_hop_sat_nhu_cau(model, data, old, current, objective, deadline):
-    """Tim cach chia cho 1-2 chuyen khi muc ngay moi can gan sat nhu cau.
-
-    Chi la buoc tim nghiem khoi tao; moi ket qua van phai qua tat ca rang buoc.
-    Khong khoa nhung thu nghiem nay vao bai toan toi uu chung.
-    """
-    day_floor = model['varlo'][model['floor_var']]
-    bad = set()
-    critical = []
-    for ni, before, rate in model['store_info']:
-        need = data['nhu_cau'][ni]
-        old_qty = sum(q*old[j] for j,q in model['quantities'][need.ma_nhu_cau].items())
-        minimum = max(0, int(np.ceil((day_floor-before)*rate-1e-5)))
-        if old_qty + 1e-6 < minimum:
-            bad.add(need.ma_diem_den)
-            if need.so_luong-minimum < min((q for q in model['quantities'][need.ma_nhu_cau].values()), default=np.inf):
-                critical.append((ni, minimum))
-    if not critical:
-        return []
-    near = set(bad)
-    for group in data['nhom_ghep']:
-        if group & bad:
-            near.update(group)
-    results = []
-    for ni, minimum in critical[:2]:
-        need = data['nhu_cau'][ni]
-        choices = []
-        for ti, trip in enumerate(data['chuyen']):
-            if not kho_duoc_cap(trip.kho, need) or not duoc_giao_diem(trip.bien_so, need.ma_diem_den, trip.lai_xe, data):
-                continue
-            if trip.so_chuyen == 2 and lay_cu_ly(trip.kho,need.ma_diem_den,data)>=GIOI_HAN_CHUYEN_2:
-                continue
-            options = tim_to_hop_ngan(data['xe'][trip.bien_so],need)
-            choices.append((ti, options))
-        trials = []
-        for ti, options in choices:
-            trials.extend([(ti,ngs)] for ngs,q in options if q>=minimum)
-        for i,(ti,options) in enumerate(choices):
-            for tj, other in choices[i+1:]:
-                by_quantity = {q:ngs for ngs,q in other}
-                quantities = sorted(by_quantity)
-                for ngs,q in options:
-                    left = bisect_left(quantities, minimum-q)
-                    right = bisect_right(quantities, need.so_luong-q)
-                    for other_q in quantities[left:right]:
-                        trials.append([(ti,ngs),(tj,by_quantity[other_q])])
-                    if len(trials)>=24:
-                        break
-        seen = set()
-        for trial in trials:
-            if deadline-time.monotonic()<.2:
-                return results
-            signature = tuple((ti,tuple(sorted(ngs))) for ti,ngs in trial)
-            if signature in seen:
-                continue
-            seen.add(signature)
-            plates = {data['chuyen'][ti].bien_so for ti,_ in trial}
-            unlocked = {ti for j,(ti,nj,ng,q) in model['assignments'].items()
-                        if old[j]>.5 and data['nhu_cau'][nj].ma_diem_den in near}
-            unlocked.update(ti for ti,t in enumerate(data['chuyen']) if t.bien_so in plates)
-            lower, upper = model['varlo'].copy(), model['varhi'].copy()
-            fixed = [j for j,(ti,nj,ng,q) in model['assignments'].items() if ti not in unlocked]
-            lower[fixed] = old[fixed];upper[fixed] = old[fixed]
-            wanted = {(ti,ng) for ti,ngs in trial for ng in ngs}
-            for j,(ti,nj,ng,q) in model['assignments'].items():
-                if nj == ni:
-                    lower[j] = upper[j] = int((ti,ng) in wanted)
-            answer = _goi_bo_giai(model,objective,True,min(18.,deadline-time.monotonic()),
-                                   bounds=(lower,upper),partial=(fixed,old[fixed]))
-            if answer['x'] is not None:
-                results.append(answer['x'])
-                # A global bound is tested by the caller; return promptly on improvement.
-                if objective @ answer['x'] >= objective @ old - 1e-7:
-                    return results
-            if len(seen)>=6:
-                break
-    return results
-
-
 # 10 tieu chi theo thu tu goc. Chi so (0..9) dung cho cham diem, khong doi theo nguoi dung.
+SAI_SO_LIT=0.001  # buoc tang lit dung khi cach toi uu <= 0,1% (0.01 = 1%: nhanh hon nhung co the mat ~1% tong lit)
+MAX_MO_LAI=None  # None = mo lai khong gioi han (nhu ban goc, ket qua tot hon); dat 1 de cac buoc cuoi co them thoi gian
 TIEU_CHI = [
     # (ma, ten hien thi, ten log, trong so thoi gian)
     ('KHACH', 'Nhu cầu khách–mặt hàng được phục vụ', 'Uu tien khach', 5),
@@ -2392,21 +2306,22 @@ TIEU_CHI = [
     ('CU_LY', 'Tổng cự ly quy ước', 'Giam cu ly', 2),
     ('SO_LAN_GIAO', 'Tổng số lần giao tại điểm nhận', 'Giam so lan giao hang', 1),
     ('GHEP_3', 'Số chuyến ghép 3 điểm', 'Giam so chuyen ghep 3 diem', 3),
-    ('LIT_CHINH', 'Lượng giao nhu cầu chính', 'Tang lit nhu cau chinh, giu tong lit', 100),
+    ('LIT_CHINH', 'Lượng giao nhu cầu chính', 'Tang lit nhu cau chinh', 100),
 ]
 MA_TIEU_CHI = {code: i for i, (code, *_rest) in enumerate(TIEU_CHI)}
+TEN_NGAN = ['Khach', 'Lai xe', 'Tong lit', 'Khu vuc', 'Ngay thap', 'Ngay cao', 'So diem', 'Cu ly', 'Lan giao', 'Ghep 3', 'Lit chinh']
 I_KHACH, I_LAI_XE, I_TONG_LIT, I_KHU_VUC, I_NGAY_THAP, I_NGAY_CAO = range(6)
 I_GHEP_3 = 9
 I_LIT_CHINH = 10
-THU_TU_MAC_DINH = [2, I_LIT_CHINH, 0, 1, 3, 4, 5, 6, I_GHEP_3, 7, 8]
+THU_TU_MAC_DINH = [2, 0, 1, I_LIT_CHINH, 3, 4, 5, 6, I_GHEP_3, 7, 8]
 
 
 def _thu_tu_uu_tien(data_or_model):
     """Danh sach chi so goc cua cac tieu chi dang bat, theo thu tu nguoi dung chon."""
     order = list(data_or_model.get('thu_tu_uu_tien') or THU_TU_MAC_DINH)
-    # Luong chinh la buoc noi bo cua tong lit, luon di ngay sau tong lit.
-    order = [k for k in order if k != I_LIT_CHINH]
-    if I_TONG_LIT in order:
+    # Luong chinh do nguoi dung xep tren menu nhung luon sau tong lit (thieu thi dat ngay sau).
+    if I_TONG_LIT in order and (I_LIT_CHINH not in order or order.index(I_LIT_CHINH) < order.index(I_TONG_LIT)):
+        order = [k for k in order if k != I_LIT_CHINH]
         order.insert(order.index(I_TONG_LIT) + 1, I_LIT_CHINH)
     if I_GHEP_3 not in order:
         pos = next((i for i, k in enumerate(order) if k in (7, 8)), len(order))
@@ -2414,7 +2329,7 @@ def _thu_tu_uu_tien(data_or_model):
     return order
 
 
-SO_TIEU_CHI_CHON = 4  # 4 tieu chi tren menu; luong chinh nam trong tong lit
+SO_TIEU_CHI_CHON = 5  # 5 tieu chi dau tren menu (gom luong nhu cau chinh)
 
 
 def _doc_phim():
@@ -2458,15 +2373,16 @@ def _bat_ve_tai_cho():
 
 
 def _chon_thu_tu_uu_tien():
-    """Menu tren cmd: chon thu tu 4 tieu chi dau bang mui ten LEN/XUONG va ENTER.
+    """Menu tren cmd: chon thu tu 5 tieu chi dau bang mui ten LEN/XUONG va ENTER.
 
     Con tro mac dinh o nut CHAY: bam ENTER la chay ngay theo thu tu mac dinh.
     Khong co ban phim tuong tac (chay tu dong, chuyen huong) -> thu tu mac dinh.
     """
-    default = [k for k in THU_TU_MAC_DINH if k != I_LIT_CHINH]
+    default = list(THU_TU_MAC_DINH)
     if not (sys.stdin and sys.stdin.isatty() and sys.stdout.isatty()):
         return _thu_tu_uu_tien({'thu_tu_uu_tien': default})
-    names = {0: 'Khach hang', 1: 'Lai xe quen cua hang', 2: 'Tong lit giao', 3: 'Khu vuc uu tien'}
+    names = {0: 'Khach hang', 1: 'Lai xe quen cua hang', 2: 'Tong lit giao', 3: 'Khu vuc uu tien',
+             I_LIT_CHINH: 'Lit nhu cau chinh (luon sau tong lit)'}
     items = default[:SO_TIEU_CHI_CHON]
     run = SO_TIEU_CHI_CHON          # vi tri nut CHAY
     cursor, held = run, False
@@ -2475,22 +2391,42 @@ def _chon_thu_tu_uu_tien():
 
     def draw(hint=None):
         nonlocal drawn
-        lines = ['', '  THU TU UU TIEN XEP XE', '']
+        # Phong cach toi gian: mau nhan, con tro, nen nhe cho dong dang chon (ky tu deu co trong font Consolas).
+        paint = (lambda code, text: f'\033[{code}m{text}\033[0m') if in_place else (lambda code, text: text)
+        accent, ok, dim, warn, pick = '1;38;5;45', '1;38;5;114', '38;5;244', '1;38;5;221', '48;5;236'
+        width = 44
+        lines = ['', '  ' + paint(accent, '\u25c6 Thu tu uu tien xep xe'), '  ' + paint(dim, '\u2500' * width)]
         for pos, k in enumerate(items):
-            text = f'{pos+1}. {names[k]}'
-            if cursor == pos:
-                lines.append(f'  > [{text}]' if held else f'  >  {text}')
+            name, _, note = names[k].partition(' (')
+            note = note.rstrip(')')
+            label = f'{pos+1}   {name}'
+            if cursor == pos and held:
+                body = f'\u2195 {label}'.ljust(width - 10) + 'doi cho'
+                lines.append('  ' + paint(f'{warn};{pick}', (' ' + body).ljust(width)))
+            elif cursor == pos:
+                body = f'\u203a {label}'
+                tail = note.rjust(width - len(body) - 1) if note else ''
+                lines.append('  ' + paint(f'{accent};{pick}', (' ' + body).ljust(width - len(tail))) + paint(f'{dim};{pick}', tail))
             else:
-                lines.append(f'     {text}')
-        lines += ['', '  >  CHAY' if cursor == run else '     CHAY', '']
+                body = f'  {label}'
+                tail = note.rjust(width - len(body) - 1) if note else ''
+                lines.append('  ' + ' ' + body.ljust(width - 1 - len(tail)) + paint(dim, tail))
+        lines.append('')
+        if cursor == run:
+            lines.append('  ' + paint(f'{ok};{pick}', ' \u203a \u25cf Bat dau chay'.ljust(width)))
+        else:
+            lines.append('  ' + paint(dim, '   \u25cb Bat dau chay'))
+        lines.append('  ' + paint(dim, '\u2500' * width))
         if hint is None:
             if cursor == run:
-                hint = '  Enter = chay      Len = doi thu tu'
+                hint = 'enter chay  \u00b7  \u25b2 chon tieu chi de doi thu tu'
             elif held:
-                hint = '  Len/Xuong = doi cho      Enter = xong'
+                hint = '\u25b2\u25bc doi cho  \u00b7  enter xong'
             else:
-                hint = '  Enter = chon de doi cho      Xuong cuoi = CHAY'
-        lines.append(hint)
+                hint = '\u25b2\u25bc di chuyen  \u00b7  enter chon de doi cho'
+            lines.append('  ' + paint(dim, hint))
+        else:
+            lines.append('  ' + paint(ok, hint))
         out = []
         if drawn and in_place:
             out.append(f'\033[{drawn}F')  # ve dau dong cua dong menu dau tien
@@ -2505,14 +2441,14 @@ def _chon_thu_tu_uu_tien():
         key = _doc_phim()
         if key == 'up':
             if held:
-                if cursor > 0:
+                if cursor > 0 and not (items[cursor] == I_LIT_CHINH and items[cursor-1] == I_TONG_LIT):
                     items[cursor-1], items[cursor] = items[cursor], items[cursor-1]
                     cursor -= 1
             elif cursor > 0:
                 cursor -= 1
         elif key == 'down':
             if held:
-                if cursor < SO_TIEU_CHI_CHON - 1:
+                if cursor < SO_TIEU_CHI_CHON - 1 and not (items[cursor] == I_TONG_LIT and items[cursor+1] == I_LIT_CHINH):
                     items[cursor+1], items[cursor] = items[cursor], items[cursor+1]
                     cursor += 1
             elif cursor < run:
@@ -2523,7 +2459,7 @@ def _chon_thu_tu_uu_tien():
             held = not held
         elif key == 'esc':
             held = False
-    draw('  Da chon. Dang chay...')
+    draw('\u25cf Da chon \u00b7 dang chay...')
     return _thu_tu_uu_tien({'thu_tu_uu_tien': items + default[SO_TIEU_CHI_CHON:]})
 
 
@@ -2586,7 +2522,7 @@ def _khoa_muc_da_dat(model, x, count=None):
             _them_rang_buoc(model, objective, upper=value+1e-7)
 
 
-def _cai_thien_nhom_xe(model, data, incumbent, deadline, rounds=60, phase=4, preserve_later=False, on_improvement=None, pos=None):
+def _cai_thien_nhom_xe(model, data, incumbent, deadline, rounds=60, phase=4, preserve_later=False, on_improvement=None, pos=None, stop_at=None):
     """Doi nhom xe theo muc tieu; chi khoa cac uu tien dung truoc muc dang xet.
 
     Chi khoa o ban sao cuc bo. Rang buoc nghiep vu va tong nhu cau khong doi.
@@ -2614,6 +2550,8 @@ def _cai_thien_nhom_xe(model, data, incumbent, deadline, rounds=60, phase=4, pre
         seconds = min(5., deadline-time.monotonic())
         if seconds < .1:
             break
+        if stop_at is not None and (float(objective@best) >= stop_at-1e-6 if maximize else float(objective@best) <= stop_at+1e-6):
+            break  # da cham can cua bo giai: khong the tot hon nua
         trip_points, need_trips = defaultdict(set), defaultdict(set)
         for j, (ti, ni, ng, cap) in local['assignments'].items():
             if working[j] > .5:
@@ -2716,12 +2654,10 @@ def _cai_thien_nhom_xe(model, data, incumbent, deadline, rounds=60, phase=4, pre
             pool.append(candidate)
         pool = [x for x in [best, *pool[-4:]] if _nghiem_hop_le(x,local)]
         working = pool[iteration % len(pool)] if stalled >= 3 and not preserve_later else best
-        print(f'  Doi nhom xe {iteration+1}/{rounds}, buoc {pos+1}: '
-              f'{float(objective@best):,.6g}', flush=True)
     return best
 
 
-def _goi_cp_sat(model, data, objective, maximize, seconds, seed):
+def _goi_cp_sat(model, data, objective, maximize, seconds, seed, gap=0.0):
     """CP-SAT cho cac buoc sau khi da khoa muc ngay; None neu khong san sang.
 
     Khong lam tron cu ly hay rang buoc: chi doi sang met neu bieu dien chinh xac.
@@ -2776,7 +2712,8 @@ def _goi_cp_sat(model, data, objective, maximize, seconds, seed):
     if remaining < .1: return {'x': None, 'optimal': False, 'gap': None}
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = remaining
-    solver.parameters.num_search_workers = 8
+    solver.parameters.num_workers = max(1, os.cpu_count() or 1)
+    if gap: solver.parameters.relative_gap_limit = float(gap)
     solver.parameters.random_seed = 17
     status = solver.solve(sat)
     raw = None
@@ -2784,7 +2721,9 @@ def _goi_cp_sat(model, data, objective, maximize, seconds, seed):
         raw = np.array([solver.value(v) for v in variables], dtype=float) / scales
         raw[model['floor_var']] = model['varlo'][model['floor_var']]
         raw[model['ceiling_var']] = model['varhi'][model['ceiling_var']]
-    return {'x': raw, 'optimal': status == cp_model.OPTIMAL, 'gap': None}
+    bound = solver.best_objective_bound/multiplier if raw is not None else None
+    return {'x': raw, 'optimal': status == cp_model.OPTIMAL, 'gap': None,
+            'bound': None if bound is None else (-bound if maximize else bound)}
 
 
 def _bo_sung_ngan_trong(selected, data, deadline, on_change=None):
@@ -2841,37 +2780,107 @@ def _bo_sung_ngan_trong(selected, data, deadline, on_change=None):
     return chosen
 
 
+def _dat_can(result, objective, x, maximize, gap):
+    """(dat, chinh_xac): nghiem x cach can tren/duoi cua bo giai khong qua gap tuong doi."""
+    bound = (result or {}).get('bound')
+    if bound is None or not np.isfinite(bound): return False, False
+    bound = -bound if maximize else bound
+    value = float(objective@x); slack = bound-value if maximize else value-bound
+    return slack <= gap*max(1., abs(value))+1e-6, slack <= 1e-6
+
+
+def _muc_tieu_can(result, maximize, gap):
+    """Gia tri du de dung tim kiem cuc bo: can cua bo giai tru sai so cho phep."""
+    bound = (result or {}).get('bound')
+    if bound is None or not np.isfinite(bound): return None
+    bound = -bound if maximize else bound
+    return bound-gap*abs(bound) if maximize else bound+gap*abs(bound)
+
+
+def _ket_luan(proven, result, objective, x, maximize, gap):
+    """(da xong, chinh xac): da chung minh theo bo giai hoac nghiem da cham can trong sai so."""
+    reached, exact = _dat_can(result, objective, x, maximize, gap)
+    if (result or {}).get('bound') is None: exact = True
+    return proven or reached, exact or not gap
+
+
+def _vn(value, decimals=0):
+    """So kieu Viet Nam: 1.234.567 hoac 1,28."""
+    return f'{value:,.{decimals}f}'.replace(',', '_').replace('.', ',').replace('_', '.')
+
+
+def _ty_le_toi_uu(value, bound, maximize):
+    """Ket qua / can ly thuyet (1.0 = toi uu); None neu chua co can dung duoc."""
+    if bound is None or not np.isfinite(bound):
+        return None
+    if (value >= bound-1e-6) if maximize else (value <= bound+1e-6):
+        return 1.0
+    if maximize:
+        return max(0., value/bound) if bound > 0 else None
+    return bound/value if bound > 0 and value > 0 else None
+
+
+def _hien_ty_le(ratio):
+    if ratio is None:
+        return ''
+    return '100%' if ratio >= 1-1e-9 else _vn(math.floor(ratio*1000)/10, 1)+'%'
+
+
+def _can_chat_nhat(maximize, *bounds):
+    """Can chat nhat trong cac can (theo khong gian muc tieu)."""
+    usable = [b for b in bounds if b is not None and np.isfinite(b)]
+    if not usable:
+        return None
+    return min(usable) if maximize else max(usable)
+
+
 def toi_uu_dieu_do(data, seed_path=None, time_limit=THOI_GIAN_TOI_UU_TOI_DA, on_incumbent=None):
     """Khach truoc tong lit; cai thien uu tien cao se mo lai cac muc phia sau."""
     started = time.monotonic();deadline=started+time_limit
     data['trip_liter_ub'] = _gioi_han_lit_tung_chuyen(data)
     base = _bo_sung_ngay_vao_mo_hinh(_tao_mo_hinh(data),data)
     base['thu_tu_uu_tien'] = data.get('thu_tu_uu_tien')
-    print(f'Mo hinh: {base["nassign"]:,} lua chon phan bo ngan.',flush=True)
     _ap_khoa_vao_mo_hinh(base,data)
     locked_plans=list(data.get('phuong_an_khoa',{}).values())
     best = _ma_hoa_ket_qua(locked_plans,base,data)
+    doing=['Tao phuong an ban dau',time.monotonic(),'']  # buoc dang chay, gio bat dau, buoc vua xong
+    n_customers=sum(bool(base['quantities'][n.ma_nhu_cau]) for n in data['nhu_cau'] if not n.ma_diem_den.upper().startswith('CH'))
+    progress={'order':_thu_tu_uu_tien(base),'index':None,'stats':[]}
+    def show(text=None,timed=True):
+        # Bang tien do: moi tieu chi kem trang thai (xong / dang chay / chua chay) va gia tri hien tai.
+        if text is not None:doing[0],doing[1]=text,(time.monotonic() if timed else None)
+        g=[float(v@best) for v,_ in _cac_muc_uu_tien_goc(base)]
+        trips=sum(best[v]>.5 for v in base['tripused'].values())
+        items=[]
+        for i,k in enumerate(progress['order']):
+            if k==7:continue  # cu ly khong hien khi dang chay
+            state='run' if i==progress['index'] else 'done' if i<len(progress['stats']) and progress['stats'][i] else 'wait'
+            value=f'{round(g[k])}/{n_customers}' if k==I_KHACH else _vn(g[k],2 if k in (I_NGAY_THAP,I_NGAY_CAO) else 0)
+            items.append((state,TEN_NGAN[k],value))
+        _bao_cao(data,info={'step_started':doing[1],'items':items,
+            'lines':[doing[0],f'{trips} chuyen, phu {_vn(g[I_TONG_LIT]-g[I_LIT_CHINH])} lit',doing[2]]})
     def accept(raw):
         nonlocal best
         candidate = _chuan_hoa_nghiem(raw,base,data)
         if candidate is not None and _diem_uu_tien(base,candidate)>_diem_uu_tien(base,best):
             best=candidate
             if on_incumbent is not None:on_incumbent(base['extract'](best),data,False)
+            show()
         return candidate
     if on_incumbent is not None and _nghiem_hop_le(best,base):
         on_incumbent(locked_plans,data,False)
-    seed_plans=data.get('phuong_an_goi_y')
+    seed_plans=data.get('phuong_an_goi_y');seed_note=''
     if seed_plans is None and seed_path is not None and Path(seed_path).is_file():
         try:
             seed_plans=_doc_ket_qua_khoi_tao(seed_path,data)[1]
         except (ValueError,KeyError,TypeError,OSError,BadZipFile,InvalidFileException) as error:
-            print(f'Khong dung ket qua cu: {error}',flush=True)
+            _bao_cao(data,log=f'Khong dung ket qua cu: {error}')
     if seed_plans:
         try:
             accept(_ma_hoa_ket_qua(seed_plans,base,data))
-            print(f'Da nap {len(seed_plans)} chuyen tu ket qua cu de khoi tao.',flush=True)
+            seed_note=f' (nap {len(seed_plans)} chuyen tu ket qua cu)'
         except (DuLieuLoi,ValueError,KeyError,TypeError,StopIteration) as error:
-            print(f'Khong dung ket qua cu: {error}',flush=True)
+            _bao_cao(data,log=f'Khong dung ket qua cu: {error}')
     def liters_of(x):
         return float(_cac_muc_uu_tien_goc(base)[I_TONG_LIT][0]@x)
     def top_up(until):
@@ -2879,9 +2888,30 @@ def toi_uu_dieu_do(data, seed_path=None, time_limit=THOI_GIAN_TOI_UU_TOI_DA, on_
         def save(plans):accept(_ma_hoa_ket_qua(plans,base,data))
         _bo_sung_ngan_trong(base['extract'](best),data,until,save)
         added=liters_of(best)-old
-        if added>0:print(f'Bo sung ngan trong: +{added:,.0f} lit; tong {liters_of(best):,.0f} lit.',flush=True)
         return added>0
-    top_up(min(deadline,time.monotonic()+min(15.,time_limit*.05)))
+    def fill_vehicles(until):
+        # Xep ca xe chua chay mot lan (moi ngan cung luc); cac xe khac giu nguyen.
+        # Chuyen chi giao cua hang phai day ngan nen them tung ngan khong tao duoc chuyen moi.
+        # Xe day ngan thi tong lit nhu nhau: uu tien nhu cau chinh de khong lap bang hang phu.
+        goc=_cac_muc_uu_tien_goc(base)
+        liters=goc[I_TONG_LIT][0]+1e-3*goc[I_LIT_CHINH][0]
+        trip_of=np.full(base['size'],-1)
+        for j,(ti,ni,ng,cap) in base['assignments'].items():trip_of[j]=ti
+        used=set(trip_of[(best>.5)&(trip_of>=0)])
+        for plate in sorted({t.bien_so for ti,t in enumerate(data['chuyen']) if ti not in used}):
+            if until-time.monotonic()<.2:break
+            free=[ti for ti,t in enumerate(data['chuyen']) if t.bien_so==plate]
+            fixed=(trip_of>=0)&~np.isin(trip_of,free)
+            lower,upper=base['varlo'].copy(),base['varhi'].copy()
+            lower[fixed]=best[fixed];upper[fixed]=best[fixed]
+            answer=_goi_bo_giai(base,liters,True,min(3.,until-time.monotonic()),best,(lower,upper))
+            if answer['x'] is not None:accept(answer['x'])
+        base.pop('_solver_cache',None)
+    budget=min(15.,time_limit*.05)
+    show()
+    fill_vehicles(min(deadline,time.monotonic()+budget))
+    top_up(min(deadline,time.monotonic()+budget*.5))
+    _bao_cao(data,log=f'Mo hinh {_vn(base["nassign"])} lua chon ngan; phuong an ban dau {_vn(liters_of(best))} lit{seed_note}.')
     order=_thu_tu_uu_tien(base)
     n_steps=len(order)
     objectives=_cac_muc_uu_tien(base)
@@ -2891,9 +2921,9 @@ def toi_uu_dieu_do(data, seed_path=None, time_limit=THOI_GIAN_TOI_UU_TOI_DA, on_
     labels=[TIEU_CHI[k][2] for k in order]
     bounds=[all_bounds.get(k) for k in order]
     weights=[TIEU_CHI[k][3] for k in order]
-    print('Thu tu uu tien: '+' > '.join(labels),flush=True)
-    stats=[None]*n_steps
-    index=0
+    stats=[None]*n_steps;done=set();known=[None]*n_steps;spent=[0.]*n_steps;progress.update(order=order,stats=stats)  # known: (can, muc khoa luc tinh) de dung lai khi lam lai
+    data['global_solver_statistics']=stats  # checkpoint luon mang ti le toi uu moi nhat
+    index=0;reopen_count=0
     while index<n_steps and deadline-time.monotonic()>.1:
         kind=order[index]
         objective,maximize=objectives[index]
@@ -2905,56 +2935,74 @@ def toi_uu_dieu_do(data, seed_path=None, time_limit=THOI_GIAN_TOI_UU_TOI_DA, on_
         proven=not np.any(objective) or (bound is not None and abs(value-bound)<1e-7)
         quota=(deadline-time.monotonic())*weights[index]/sum(weights[index:])
         stage_deadline=min(deadline,time.monotonic()+quota)
-        print(f'Dang toi uu buoc {index+1}/{n_steps}: {labels[index]}...',flush=True)
+        gap=SAI_SO_LIT if kind in (I_TONG_LIT,I_LIT_CHINH) else 0.;exact=True
+        name=labels[index]+(' (lam lai)' if index in done else '')
+        step_started=time.monotonic()
+        progress['index']=index
+        show(f'Buoc {index+1}/{n_steps}' + (' (lam lai)' if index in done else ''))
         result=None
         if not proven:
             if kind==I_TONG_LIT:
                 # Integer CP-SAT searches volume before imposing any day balancing targets.
                 seconds=max(.01,(stage_deadline-time.monotonic())*.55)
-                result=_goi_cp_sat(model,data,objective,True,seconds,best)
-                if result is None:result=_goi_bo_giai(model,objective,True,seconds,best)
+                result=_goi_cp_sat(model,data,objective,True,seconds,best,gap)
+                if result is None:result=_goi_bo_giai(model,objective,True,seconds,best,gap=gap)
                 candidate=_chuan_hoa_nghiem(result['x'],model,data)
                 if candidate is not None:accept(candidate)
                 proven=bool(result['optimal']) and candidate is not None and abs(float(objective@candidate)-float(objective@best))<1e-7
+                proven,exact=_ket_luan(proven,result,objective,best,True,gap)
                 if not proven and stage_deadline-time.monotonic()>.2:
                     top_up(min(stage_deadline,time.monotonic()+5))
-                    accept(_cai_thien_nhom_xe(model,data,best,stage_deadline,rounds=100,phase=kind+1,on_improvement=accept,pos=index))
+                    accept(_cai_thien_nhom_xe(model,data,best,stage_deadline,rounds=100,phase=kind+1,on_improvement=accept,pos=index,stop_at=_muc_tieu_can(result,True,gap)))
+                    proven,exact=_ket_luan(proven,result,objective,best,True,gap)
             else:
                 if index>=1 and stage_deadline-time.monotonic()>.2:
                     local_deadline=min(stage_deadline,time.monotonic()+quota*.25)
                     accept(_cai_thien_nhom_xe(model,data,best,local_deadline,phase=kind+1,on_improvement=accept,pos=index))
                 seconds=stage_deadline-time.monotonic()
                 if seconds>.1:
-                    result=_goi_cp_sat(model,data,objective,maximize,seconds,best) if kind in (I_LAI_XE, I_KHU_VUC, 6, 7, 8, I_GHEP_3, I_LIT_CHINH) else None
-                    if result is None:result=_goi_bo_giai(model,objective,maximize,max(.01,stage_deadline-time.monotonic()),best)
+                    result=_goi_cp_sat(model,data,objective,maximize,seconds,best,gap) if kind in (I_LAI_XE, I_KHU_VUC, 6, 7, 8, I_GHEP_3, I_LIT_CHINH) else None
+                    if result is None:result=_goi_bo_giai(model,objective,maximize,max(.01,stage_deadline-time.monotonic()),best,gap=gap)
                     candidate=_chuan_hoa_nghiem(result['x'],model,data)
                     if candidate is not None:accept(candidate)
                     proven=bool(result['optimal']) and candidate is not None and abs(float(objective@candidate)-float(objective@best))<1e-7
+                    proven,exact=_ket_luan(proven,result,objective,best,maximize,gap)
         # Fill using the original business constraints, never a stale ceiling on days.
         top_up(min(deadline,time.monotonic()+3))
         value=float(objective@best)
-        if bound is not None and abs(value-bound)<1e-7:proven=True
-        stats[index]=dict(objective=labels[index],value=value,proven_optimal=proven,gap=None)
-        status='da chung minh toi uu' if proven else 'phuong an kha thi, chua chung minh toi uu'
-        print(f'Xong buoc {index+1}/{n_steps}: {value:,.6g} ({status}).',flush=True)
-        # Muc uu tien cao (3 muc dau) duoc cai thien o buoc sau: mo lai cac muc phia sau no.
-        reopened=None
-        for j in range(min(index,3)):
-            now=float(objectives[j][0]@best)
-            if (now>initial[j]+1e-7) if objectives[j][1] else (now<initial[j]-1e-7):
-                reopened=j;break
-        if reopened is not None:
-            print(f'{labels[reopened]} duoc cai thien: mo lai cac uu tien phia sau.',flush=True)
+        if bound is not None and abs(value-bound)<1e-7:proven=exact=True
+        solver_bound=(result or {}).get('bound')
+        if solver_bound is not None and np.isfinite(solver_bound):solver_bound=-solver_bound if maximize else solver_bound
+        old=known[index]
+        still_valid=old is not None and all((a>=b-1e-7) if objectives[j][1] else (a<=b+1e-7) for j,(a,b) in enumerate(zip(initial,old[1])))
+        tight=value if proven and exact else _can_chat_nhat(maximize,bound,solver_bound,old[0] if still_valid else None)
+        if tight is not None:known[index]=(tight,initial)
+        tight=None if tight is None else float(tight)
+        ratio=_ty_le_toi_uu(value,tight,maximize)
+        spent[index]+=time.monotonic()-step_started
+        stats[index]=dict(objective=labels[index],kind=kind,value=value,proven_optimal=proven,gap=None,bound=tight,seconds=spent[index])
+        done.add(index)
+        doing[2]=(f'Vua xong: {labels[index]} = {_vn(value,2 if kind in (I_NGAY_THAP,I_NGAY_CAO) else 0)}'
+                  f' ({_hien_ty_le(ratio) or "chua co can"}, {time.monotonic()-step_started:.0f}s)')
+        if on_incumbent is not None:on_incumbent(base['extract'](best),data,False)
+        # Muc uu tien cao (3 muc dau) duoc cai thien o buoc sau: mo lai cac muc phia sau no,
+        # toi da MAX_MO_LAI lan de cac buoc cuoi van con thoi gian.
+        reopened=next((j for j in range(min(index,3)) if (float(objectives[j][0]@best)>initial[j]+1e-7 if objectives[j][1] else float(objectives[j][0]@best)<initial[j]-1e-7)),None)
+        if reopened is not None and (MAX_MO_LAI is None or reopen_count<MAX_MO_LAI):
+            reopen_count+=1
             stats[reopened+1:]=[None]*(n_steps-reopened-1)
             index=reopened+1
-        else:index+=1
+        else:
+            index+=1
     for i,(objective,_) in enumerate(objectives):
         actual=float(objective@best)
-        if stats[i] is None:stats[i]=dict(objective=labels[i],value=actual,proven_optimal=False,gap=None)
+        if stats[i] is None:stats[i]=dict(objective=labels[i],kind=order[i],value=actual,proven_optimal=False,gap=None,bound=None)
         elif abs(stats[i]['value']-actual)>1e-7:stats[i].update(value=actual,proven_optimal=False,gap=None)
     data['global_solver_statistics']=stats
     data['solver_incomplete']=any(not s['proven_optimal'] for s in stats)
     data['solver_elapsed_seconds']=time.monotonic()-started
+    progress['index']=None;show('Xong toi uu',timed=False)
+    if not data.get('status_path'):_trang_thai('')
     if not _nghiem_hop_le(best,base):
         raise DuLieuLoi('Chua tim duoc nghiem thoa muc nhu cau chinh toi thieu; tang thoi gian hoac kiem tra --min-main-liters.')
     return base['extract'](best)
@@ -3003,17 +3051,58 @@ def _toi_uu_co_han(data, seed_path, seconds):
     deadline = time.monotonic()+seconds
     with tempfile.TemporaryDirectory(prefix='sx_opt_') as temporary:
         checkpoint = Path(temporary)/'best.json'
+        status_path = Path(temporary)/'status.json'
         process = multiprocessing.get_context('spawn').Process(
-            target=_worker_toi_uu,args=(data,seed_path,seconds,checkpoint))
+            target=_worker_toi_uu,args=(dict(data,status_path=str(status_path)),seed_path,seconds,checkpoint))
         process.start()
+        started, total, logged, drawn = data.get('run_started', time.monotonic()), data.get('time_limit_total', seconds), 0, 0
+        block = sys.stdout.isatty() and _bat_ve_tai_cho()
+        def erase():
+            nonlocal drawn
+            if block and drawn:sys.stdout.write(f'\033[{drawn}F\033[J')
+            elif not block:_trang_thai('')
+            drawn = 0
+        def draw(final=False):
+            nonlocal logged, drawn
+            try:status = json.loads(status_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):return
+            new_log = status['log'][logged:]
+            if new_log:erase()
+            for message in new_log:print(message, flush=True)
+            logged = len(status['log'])
+            if not status['lines']:return
+            if final and data.get('het_gio'):
+                # Buoc dang chay bi dung giua chung: danh dau chua xong.
+                status['lines'][0] = 'Het gio';status['step_started'] = None
+                status['items'] = [('wait' if state == 'run' else state, name, value) for state, name, value in status.get('items', [])]
+            now = time.monotonic()
+            done = min(1., (now-started)/max(total, 1e-9))
+            title, extra, last = (status['lines'] + ['', '', ''])[:3]
+            head = (f'{now-started:>3.0f}/{total:.0f}s [{"#"*round(done*10):-<10}] {title}'
+                    + (f' ({now-status["step_started"]:.0f}s)' if status.get('step_started') else '') + f' | {extra}')
+            if not block:
+                _trang_thai(head)
+                if final:print(flush=True)
+                return
+            # v = xong (xanh), > = dang chay (vang), . = chua chay (xam)
+            style = {'done': ('v', '\033[32m'), 'run': ('>', '\033[1;33m'), 'wait': ('.', '\033[90m')}
+            cells = [style[state][1] + f'{style[state][0]} {name:<9}{value:>9}' + '\033[0m' for state, name, value in status.get('items', [])]
+            rows = ['   '.join(cells[i:i+3]) for i in range(0, len(cells), 3)]
+            lines = [head[:78]] + rows + ([last[:78]] if last else [])
+            out = f'\033[{drawn}F' if drawn else ''
+            sys.stdout.write(out + ''.join(f'\033[2K  {line}\n' for line in lines))
+            sys.stdout.flush()
+            drawn = 0 if final else len(lines)  # lan ve cuoi giu nguyen tren man hinh
         try:
             while process.is_alive() and time.monotonic()<deadline:
-                process.join(min(.2,max(.001,deadline-time.monotonic())))
+                process.join(min(.5,max(.001,deadline-time.monotonic())))
+                draw()
             timed_out = process.is_alive()
             if timed_out:
                 process.terminate();process.join(2)
                 if process.is_alive():process.kill();process.join()
-                print('Da het ngan sach toi uu; dung phuong an tot nhat da luu.',flush=True)
+                data['het_gio']=True
+            draw(final=True)
             if not checkpoint.is_file():
                 raise DuLieuLoi('Bo giai chua luu duoc nghiem hop le. Thu tang --time-limit.')
             saved = json.loads(checkpoint.read_text(encoding='utf-8'))
@@ -3054,9 +3143,6 @@ def main():
     OUT = args.output_dir
     thu_tu = THU_TU_MAC_DINH.copy() if args.khong_hoi else _chon_thu_tu_uu_tien()
     run_started = time.monotonic()  # tinh thoi gian chay sau khi nguoi dung chon xong
-    print('Thu tu uu tien: ' + ' > '.join(f'{i+1}. {TIEU_CHI[k][2]}' for i, k in enumerate([k for k in thu_tu if k != I_LIT_CHINH][:SO_TIEU_CHI_CHON]))
-          + ' > (cac tieu chi sau co dinh)', flush=True)
-    print('Dang doc va kiem tra du lieu...', flush=True)
     data = tai_du_lieu()
     kiem_tra_dau_vao(data)
     data['thu_tu_uu_tien'] = thu_tu
@@ -3065,9 +3151,13 @@ def main():
     if phu:
         data = _them_nhu_cau_phu(data, phu, FILES['nhu_cau'])
         data.pop('nhu_cau_khong_co_chuyen', None)
-    print(f"Toi uu chung nhu cau chinh + phu; nhu cau chinh toi thieu {args.min_main_liters:,.0f} lit.", flush=True)
     excluded = _nhu_cau_khong_co_chuyen(data)
-    print(f'Tach rieng {len(excluded)} nhu cau khong co chuyen/ngan phu hop.', flush=True)
+    n_phu = len(data.get('nhu_cau_phu_ids') or ())
+    print(f"Du lieu: {len(data['nhu_cau'])-n_phu} nhu cau chinh + {n_phu} phu, {len(data['xe'])} xe / {len(data['chuyen'])} chuyen"
+          + (f'; bo {len(excluded)} nhu cau khong co chuyen/ngan phu hop' if excluded else '')
+          + (f'; nhu cau chinh toi thieu {_vn(args.min_main_liters)} lit' if args.min_main_liters > 0 else '') + '.', flush=True)
+    data['run_started'] = run_started
+    data['time_limit_total'] = args.time_limit
     seed_path = args.seed or args.output_dir / 'CHI_TIET_DIEU_DO.xlsx'
     if Path(seed_path).is_file():
         try:
@@ -3095,25 +3185,40 @@ def main():
         raise DuLieuLoi('Ket qua chua dat muc nhu cau chinh toi thieu; khong ghi de OUTPUT.')
     args.output_dir.mkdir(parents=True, exist_ok=True)
     _ghi_bang_dieu_do(chosen,data,data.get('ngay_dieu_do'))
-    print(f'HOAN THANH: {len({point for p in chosen for point in p.diem_giao})} diem nhan, '
-          f'{len(chosen)} chuyen, {sum(p.tong_san_luong for p in chosen):,} lit')
-    print(f'Cu ly quy uoc: {sum(p.cu_ly_km for p in chosen):g} km (kho den diem xa nhat moi chuyen)')
+    total = sum(p.tong_san_luong for p in chosen)
+    phu_liters = data.get('lit_nhu_cau_phu', 0)
+    print(f'\nHOAN THANH sau {time.monotonic()-run_started:.0f}s (ngan sach {args.time_limit:g}s): '
+          f'{len(chosen)} chuyen / {len({p.chuyen.bien_so for p in chosen})} xe, '
+          f'{len({point for p in chosen for point in p.diem_giao})} diem nhan, {_vn(total)} lit'
+          + (f' (chinh {_vn(total-phu_liters)} + phu {_vn(phu_liters)})' if phu_ids else '') + '.')
+    _in_bang_tieu_chi(chosen, data)
     if data.get('phuong_an_khoa'):
-        print(f"Chuyen khoa giu nguyen: {len(data['phuong_an_khoa'])}")
-    if data.get('nhu_cau_phu_ids'):
-        print(f"Trong do nhu cau phu: {data.get('lit_nhu_cau_phu', 0):,} lit")
-    print(f'So lai xe co it nhat 1 diem giao dung khu vuc uu tien: {_dem_lai_xe_dung_khu_vuc(chosen,data)}')
-    prio_count = sum(1 for p in chosen for point in p.diem_giao if khop_lai_xe_uu_tien(p.chuyen.lai_xe, point))
-    prio_total = sum(1 for p in chosen for point in p.diem_giao if _UU_TIEN_THEO_CH.get(point.upper()))
-    print(f'Uu tien lai xe: {prio_count}/{prio_total} diem giao dung lai xe uu tien.')
-    if data['solver_incomplete']:
-        print('Luu y: mot so buoc het thoi gian, ket qua hop le nhung chua chung minh toi uu tat ca tieu chi.')
+        print(f"  Chuyen khoa giu nguyen: {len(data['phuong_an_khoa'])}")
     pvo_export = _tong_xuat_pvo(chosen)
-    for product, limit in sorted(data['max_pvo'].items()):
-        print(f'PVO {product}: xuat {pvo_export.get(product, 0):g} / {limit:g} lit')
-    print(f'Ket qua: {args.output_dir}')
-    print(f'Thoi gian ca lan chay: {time.monotonic()-run_started:.1f} giay '
-          f'(ngan sach {args.time_limit:g} giay).')
+    print('  PVO da xuat / con lai (lit): ' + ' | '.join(
+        f"{data['mat_hang'].get(code, code)} {_vn(pvo_export.get(code, 0))} / {_vn(max(0., limit-pvo_export.get(code, 0)))}"
+        for code, limit in sorted(data['max_pvo'].items())))
+    print(f"  File: {args.output_dir / 'CHI_TIET_DIEU_DO.xlsx'}")
+
+
+def _in_bang_tieu_chi(selected, data):
+    """Bang ket qua cuoi: gia tri, max ly thuyet va ti le toi uu tung tieu chi."""
+    score = _diem_phuong_an_goc(selected, data)
+    max_vals = _max_ly_thuyet(data)
+    stats = {s['kind']: s for s in data.get('global_solver_statistics') or [] if s and 'kind' in s}
+    prio_total = sum(1 for p in selected for point in p.diem_giao if _UU_TIEN_THEO_CH.get(point.upper()))
+    notes = {I_LAI_XE: f'  ({prio_total} diem co lai xe uu tien)',
+             I_KHU_VUC: f'  ({_dem_lai_xe_dung_khu_vuc(selected, data)} lai xe)'}
+    print(f'  {"Tieu chi":<42}{"Ket qua":>11}{"Max":>10}{"Toi uu":>8}{"Thoi gian":>11}')
+    for rank, k in enumerate(_thu_tu_uu_tien(data), 1):
+        maximize = k not in (I_NGAY_CAO, 7, 8, I_GHEP_3)
+        value = score[k] if maximize else -score[k]
+        ratio = _ty_le_toi_uu(value, stats.get(k, {}).get('bound'), maximize)
+        decimals = 2 if k in (I_NGAY_THAP, I_NGAY_CAO) else 0
+        top = _vn(max_vals[k]) if max_vals[k] is not None else ''
+        spent = stats.get(k, {}).get('seconds')
+        spent = f'{spent:.0f}s' if spent is not None else ('het gio' if data.get('het_gio') else '-')
+        print(f'  {rank:>2}. {TIEU_CHI[k][2]:<38}{_vn(value, decimals):>11}{top:>10}{_hien_ty_le(ratio):>8}{spent:>11}{notes.get(k, "")}')
 
 
 def _diem_phuong_an(selected, data):
@@ -3153,63 +3258,6 @@ def _diem_phuong_an_goc(selected, data):
             len(points), round(-sum(p.cu_ly_km for p in selected), 5), -stops,
             -sum(len(set(p.diem_giao)) == 3 for p in selected),
             sum(q for need_id,q in delivered.items() if need_id not in phu_ids))
-
-
-def _can_bang_tuan_tu(selected, data, deadline):
-    """Bounded lexicographic local search; preserve the first four priorities."""
-    m = sys.modules[__name__]
-    d = data
-    plans = list(selected)
-    excluded = _nhu_cau_khong_co_chuyen(data)
-    active = [n for n in d['nhu_cau'] if n.ma_diem_den.upper().startswith('CH')
-              and n.ma_nhu_cau not in excluded]
-    order = m._thu_tu_uu_tien(d)
-    if m.I_NGAY_THAP not in order:
-        return plans  # nguoi dung tat tieu chi nang ngay thap nhat: khong can bang
-    keep = order.index(m.I_NGAY_THAP)  # giu nguyen cac tieu chi dung truoc
-    def score(plans):
-     qty=defaultdict(float)
-     for p in plans:
-      for a in p.phan_bo_ngan.values():qty[a['ma_nhu_cau']]+=a['so_luong']
-     days=sorted(d['so_ngay_ban_duoc'][n.ma_nhu_cau]+qty[n.ma_nhu_cau]/d['luong_ban_moi_ngay'][(n.ma_diem_den,n.mat_hang)] for n in active)
-     goc=m._diem_phuong_an_goc(plans,d)
-     out=[]
-     for k in order:
-      out.extend(tuple(round(v,7) for v in days) if k==m.I_NGAY_THAP else (goc[k],))
-     return tuple(out)
-    moves=0;initial=score(plans)
-    while time.monotonic()<deadline:
-     best=score(plans);winner=None
-     qty=defaultdict(float)
-     for p in plans:
-      for a in p.phan_bo_ngan.values():qty[a['ma_nhu_cau']]+=a['so_luong']
-     targets=sorted(active,key=lambda n:d['so_ngay_ban_duoc'][n.ma_nhu_cau]+qty[n.ma_nhu_cau]/d['luong_ban_moi_ngay'][(n.ma_diem_den,n.mat_hang)])
-     for n in targets:
-      if time.monotonic()>deadline:break
-      for i,p in enumerate(plans):
-       if not m.kho_duoc_cap(p.chuyen.kho,n) or not m.duoc_giao_diem(p.chuyen.bien_so,n.ma_diem_den,p.chuyen.lai_xe,d):continue
-       for ng,a in p.phan_bo_ngan.items():
-        if time.monotonic()>deadline:break
-        if a['ma_nhu_cau']==n.ma_nhu_cau or not a['ma_diem_den'].startswith('CH'):continue
-        if qty[n.ma_nhu_cau]+a['so_luong']>n.so_luong+1e-6:continue
-        alloc=dict(p.phan_bo_ngan);alloc[ng]=dict(ma_nhu_cau=n.ma_nhu_cau,ma_diem_den=n.ma_diem_den,mat_hang=n.mat_hang,so_luong=a['so_luong'])
-        pts={v['ma_diem_den'] for v in alloc.values()}
-        if len(pts)>m.MAX_DIEM_MOI_CHUYEN or not m.duoc_ghep_nhom(pts,d):continue
-        if len(pts)>1 and m._c1_cam_ghep(p.chuyen,pts,d):continue
-        pts=tuple(sorted(pts,key=lambda pt:(m.lay_cu_ly(p.chuyen.kho,pt,d),pt)))
-        new=replace(p,phan_bo_ngan=alloc,diem_giao=pts,ma_nhu_cau=tuple(sorted({v['ma_nhu_cau'] for v in alloc.values()})),cu_ly_km=m.lay_cu_ly(p.chuyen.kho,pts[-1],d))
-        trial=list(plans);trial[i]=new
-        try:m.kiem_tra_ket_qua(trial,d)
-        except m.DuLieuLoi:continue
-        sc=score(trial)
-        if any(sc[j]<initial[j] for j in range(keep)):continue
-        if sc>best:best=sc;winner=trial
-     if winner is None:break
-     plans=winner;moves+=1;print(f'Can bang tuan tu: doi {moves} ngan; cac muc ngay thap {best[keep:keep+5]}', flush=True)
-    data['can_bang_so_lan_doi'] = moves
-    if moves:
-        data['solver_incomplete'] = True
-    return plans
 
 
 def _doc_nhu_cau_phu(path, main_needs):
@@ -3257,93 +3305,6 @@ def _them_nhu_cau_phu(data, phu, path):
     merged['luong_ban_moi_ngay'] = {**data['luong_ban_moi_ngay'], **rates}
     merged['nhu_cau_phu_ids'] = frozenset(n.ma_nhu_cau for n in phu)
     return merged
-
-
-def _lap_day_nhu_cau_phu(selected, data, deadline=None):
-    """Buoc cuoi: chi them nhu cau phu vao ngan dang trong; khong dong vao hang da xep.
-
-    Uu tien: diem da co tren chuyen (do them cung cua hang), roi mat hang it ngay ban hon.
-    Moi lan them deu qua kiem_tra_ket_qua (kho, xe/lai xe, ghep tuyen, cu ly, so diem, ton PVO...).
-    Chuyen da khoa khong bi them.
-    """
-    phu_ids = data.get('nhu_cau_phu_ids') or frozenset()
-    if not phu_ids:
-        return list(selected)
-    chosen = list(selected)
-    phu = [n for n in data['nhu_cau'] if n.ma_nhu_cau in phu_ids]
-    remaining = {n.ma_nhu_cau: n.so_luong for n in phu}
-    for plan in chosen:
-        for a in plan.phan_bo_ngan.values():
-            if a['ma_nhu_cau'] in remaining:
-                remaining[a['ma_nhu_cau']] -= a['so_luong']
-    locked = data.get('phuong_an_khoa', {})
-    second_trips = {p.chuyen.bien_so for p in chosen if p.chuyen.so_chuyen == 2}
-    added = liters = 0
-    improved = True
-    while improved and (deadline is None or time.monotonic() < deadline):
-        improved = False
-        for idx, plan in enumerate(chosen):
-            if (plan.chuyen.bien_so, plan.chuyen.so_chuyen) in locked:
-                continue
-            vehicle = data['xe'][plan.chuyen.bien_so]
-            empty = sorted(((ng, q) for ng, q in vehicle.cac_ngan.items() if ng not in plan.phan_bo_ngan),
-                           key=lambda item: -item[1])
-            for ng, q in empty:
-                best = None
-                for need in phu:
-                    if remaining[need.ma_nhu_cau] + 1e-6 < q:
-                        continue
-                    if (vehicle.mat_hang_ngan and ng in vehicle.mat_hang_ngan
-                            and need.mat_hang not in vehicle.mat_hang_ngan[ng]):
-                        continue
-                    if not kho_duoc_cap(plan.chuyen.kho, need):
-                        continue
-                    if not duoc_giao_diem(plan.chuyen.bien_so, need.ma_diem_den, plan.chuyen.lai_xe, data):
-                        continue
-                    points = set(plan.diem_giao) | {need.ma_diem_den}
-                    if len(points) > MAX_DIEM_MOI_CHUYEN or not duoc_ghep_nhom(points, data):
-                        continue
-                    if len(points) > 1 and _c1_cam_ghep(plan.chuyen, points, data):
-                        continue
-                    try:
-                        distance = max(plan.cu_ly_km, lay_cu_ly(plan.chuyen.kho, need.ma_diem_den, data))
-                    except DuLieuLoi:
-                        continue
-                    if plan.chuyen.so_chuyen == 2 and distance >= GIOI_HAN_CHUYEN_2:
-                        continue
-                    if (plan.chuyen.so_chuyen == 1 and plan.chuyen.bien_so in second_trips
-                            and distance >= GIOI_HAN_CHUYEN_1):
-                        continue
-                    allocations = dict(plan.phan_bo_ngan)
-                    allocations[ng] = dict(ma_nhu_cau=need.ma_nhu_cau, ma_diem_den=need.ma_diem_den,
-                                           mat_hang=need.mat_hang, so_luong=q)
-                    ordered_points = tuple(sorted(points, key=lambda p: (lay_cu_ly(plan.chuyen.kho, p, data), p)))
-                    candidate = PhuongAn(plan.chuyen, tuple(sorted({a['ma_nhu_cau'] for a in allocations.values()})),
-                                         ordered_points, allocations, plan.tong_san_luong + q, distance)
-                    trial = chosen.copy()
-                    trial[idx] = candidate
-                    try:
-                        kiem_tra_ket_qua(trial, data)
-                    except DuLieuLoi:
-                        continue
-                    score = (need.ma_diem_den in plan.diem_giao,
-                             -float(data['so_ngay_ban_duoc'].get(need.ma_nhu_cau) or 0.),
-                             remaining[need.ma_nhu_cau])
-                    if best is None or score > best[0]:
-                        best = (score, need, trial)
-                if best is not None:
-                    _, need, chosen = best
-                    remaining[need.ma_nhu_cau] -= q
-                    added += 1
-                    liters += q
-                    improved = True
-                    break
-            if improved:
-                break
-    data['lit_nhu_cau_phu'] = sum(a['so_luong'] for p in chosen for a in p.phan_bo_ngan.values()
-                                  if a['ma_nhu_cau'] in phu_ids)
-    print(f'Lap ngan trong bang nhu cau phu: them {added} ngan, +{liters:,.0f} lit.'.replace(',', '.'), flush=True)
-    return chosen
 
 
 def _lap_day_ngan_trong(selected, data):
@@ -3444,382 +3405,8 @@ def _lap_day_ngan_trong(selected, data):
             if improved:
                 break  # Re-scan tu dau
 
-    print(f'Lap day ngan trong: them {total_added} ngan, +{added_liters:,.0f} lit.'.replace(',', '.'), flush=True)
-    return chosen
-
-
-def _can_bang_ngay_sau_giao(selected, data):
-    """Hau xu ly: hoan doi ngan de can bang ngay sau giao.
-
-    Giu nguyen tong lit; doi ngan tu nhu cau ngay cao sang nhu cau ngay thap hon.
-    Chap nhan khi: min(ngay) khong giam, so diem khu vuc khong giam,
-    so diem giao khong giam. Gioi han 500 vong.
-    """
-    all_needs = {n.ma_nhu_cau: n for n in data['nhu_cau']}
-    luong_ban = data.get('luong_ban_moi_ngay', {})
-    so_ngay_truoc = {n.ma_nhu_cau: data['so_ngay_ban_duoc'].get(n.ma_nhu_cau)
-                     for n in data['nhu_cau']}
-    if not luong_ban:
-        return selected
-
-    chosen = list(selected)
-
-    def _tinh_delivered(plans):
-        d = defaultdict(int)
-        for plan in plans:
-            for alloc in plan.phan_bo_ngan.values():
-                d[alloc['ma_nhu_cau']] += alloc['so_luong']
-        return d
-
-    def _remaining(plans):
-        r = {n.ma_nhu_cau: n.so_luong for n in data['nhu_cau']}
-        for plan in plans:
-            for alloc in plan.phan_bo_ngan.values():
-                r[alloc['ma_nhu_cau']] -= alloc['so_luong']
-        return r
-
-    def _ngay_sau(ma_nhu_cau, delivered_map):
-        before = so_ngay_truoc.get(ma_nhu_cau)
-        need = all_needs[ma_nhu_cau]
-        key = (need.ma_diem_den.upper(), need.mat_hang)
-        rate = luong_ban.get(key)
-        if before is None or rate is None or rate <= 0:
-            return None
-        return before + delivered_map.get(ma_nhu_cau, 0) / rate
-
-    # Tap nhu cau ban dau duoc giao - luon kiem tra ke ca khi bi rut het hang
-    _init_delivered_needs = None
-
-    def _min_ngay_delivered(delivered_map):
-        nonlocal _init_delivered_needs
-        if _init_delivered_needs is None:
-            _init_delivered_needs = {nc for nc, qty in delivered_map.items() if qty > 0}
-        days = []
-        for nc in _init_delivered_needs:
-            d = _ngay_sau(nc, delivered_map)
-            if d is not None:
-                days.append(d)
-        return min(days) if days else None
-
-    def _dem_diem_khu_vuc(plans):
-        """Dem so (chuyen, diem_giao) dung khu vuc uu tien."""
-        seen = set()
-        for plan in plans:
-            bs = plan.chuyen.bien_so
-            if not _chuoi(data['xe'][bs].khu_vuc_uu_tien):
-                continue
-            for alloc in plan.phan_bo_ngan.values():
-                diem = alloc['ma_diem_den']
-                if khop_khu_vuc(bs, diem, data):
-                    key = (id(plan.chuyen), diem)
-                    seen.add(key)
-        return len(seen)
-
-    def _dem_diem_giao(plans):
-        """Dem so diem giao (delivery points) duoc phuc vu."""
-        return len({alloc['ma_diem_den']
-                    for plan in plans
-                    for alloc in plan.phan_bo_ngan.values()})
-
-    # Tinh cac chi tieu ban dau
-    init_region = _dem_diem_khu_vuc(chosen)
-    init_points = _dem_diem_giao(chosen)
-    init_delivered = _tinh_delivered(chosen)
-    init_total_lit = sum(init_delivered.values())
-
-    total_swaps = 0
-    MAX_ROUNDS = 500
-    swapped_pairs = set()
-
-    for _round in range(MAX_ROUNDS):
-        delivered = _tinh_delivered(chosen)
-        remaining = _remaining(chosen)
-        current_min = _min_ngay_delivered(delivered)
-        if current_min is None:
-            break
-
-        # Tinh ngay sau giao cho moi nhu cau
-        ngay_map = {}
-        for nc in delivered:
-            if delivered[nc] > 0:
-                day = _ngay_sau(nc, delivered)
-                if day is not None:
-                    ngay_map[nc] = day
-        for n in data['nhu_cau']:
-            if n.ma_nhu_cau not in ngay_map:
-                day = _ngay_sau(n.ma_nhu_cau, delivered)
-                if day is not None:
-                    ngay_map[n.ma_nhu_cau] = day
-
-        # Sap xep tat ca ngan toan cuc theo ngay giam dan
-        all_compartments = []
-        for plan_idx, plan in enumerate(chosen):
-            for ng, alloc in plan.phan_bo_ngan.items():
-                cur_day = ngay_map.get(alloc['ma_nhu_cau'])
-                if cur_day is not None:
-                    all_compartments.append((-cur_day, plan_idx, ng, alloc))
-        all_compartments.sort()
-
-        found = False
-        for _, plan_idx, ng, alloc in all_compartments:
-                if found:
-                    break
-                plan = chosen[plan_idx]
-                vehicle = data['xe'][plan.chuyen.bien_so]
-                cur_nc = alloc['ma_nhu_cau']
-                cur_day = ngay_map.get(cur_nc)
-                if cur_day is None:
-                    continue
-                cap = alloc['so_luong']
-
-                candidates = []
-                for need in data['nhu_cau']:
-                    if need.ma_nhu_cau == cur_nc:
-                        continue
-                    target_day = ngay_map.get(need.ma_nhu_cau)
-                    if target_day is None or target_day >= cur_day - 1e-7:
-                        continue
-                    swap_key = (plan_idx, ng, cur_nc, need.ma_nhu_cau)
-                    if swap_key in swapped_pairs:
-                        continue
-                    if remaining[need.ma_nhu_cau] + 1e-6 < cap:
-                        continue
-                    if not kho_duoc_cap(plan.chuyen.kho, need):
-                        continue
-                    if not duoc_giao_diem(plan.chuyen.bien_so, need.ma_diem_den, plan.chuyen.lai_xe, data):
-                        continue
-                    if vehicle.mat_hang_ngan and ng in vehicle.mat_hang_ngan and need.mat_hang not in vehicle.mat_hang_ngan[ng]:
-                        continue
-                    new_points = set()
-                    for ng2, a2 in plan.phan_bo_ngan.items():
-                        if ng2 == ng:
-                            new_points.add(need.ma_diem_den)
-                        else:
-                            new_points.add(a2['ma_diem_den'])
-                    if len(new_points) > MAX_DIEM_MOI_CHUYEN:
-                        continue
-                    if not duoc_ghep_nhom(new_points, data):
-                        continue
-                    if len(new_points) > 1 and _c1_cam_ghep(plan.chuyen, new_points, data):
-                        continue
-                    candidates.append((target_day, need))
-
-                if not candidates:
-                    continue
-
-                candidates.sort(key=lambda x: x[0])
-
-                for _, best_target in candidates:
-                    # Kiem tra min ngay khong giam
-                    trial_delivered = dict(delivered)
-                    trial_delivered[cur_nc] -= cap
-                    trial_delivered[best_target.ma_nhu_cau] = trial_delivered.get(best_target.ma_nhu_cau, 0) + cap
-                    new_min = _min_ngay_delivered(trial_delivered)
-                    if new_min is None or new_min < current_min - 1e-7:
-                        swapped_pairs.add((plan_idx, ng, cur_nc, best_target.ma_nhu_cau))
-                        continue
-
-                    # Xay dung plan moi
-                    new_allocations = dict(plan.phan_bo_ngan)
-                    new_allocations[ng] = dict(ma_nhu_cau=best_target.ma_nhu_cau,
-                                               ma_diem_den=best_target.ma_diem_den,
-                                               mat_hang=best_target.mat_hang,
-                                               so_luong=cap)
-                    new_pts = tuple(sorted(
-                        {a['ma_diem_den'] for a in new_allocations.values()},
-                        key=lambda p: (lay_cu_ly(plan.chuyen.kho, p, data), p)))
-                    new_plan = PhuongAn(
-                        plan.chuyen,
-                        tuple(sorted({a['ma_nhu_cau'] for a in new_allocations.values()})),
-                        new_pts, new_allocations,
-                        sum(a['so_luong'] for a in new_allocations.values()),
-                        lay_cu_ly(plan.chuyen.kho, new_pts[-1], data))
-
-                    trial = chosen.copy()
-                    trial[plan_idx] = new_plan
-
-                    # Kiem tra rang buoc co ban
-                    try:
-                        kiem_tra_ket_qua(trial, data)
-                    except DuLieuLoi:
-                        swapped_pairs.add((plan_idx, ng, cur_nc, best_target.ma_nhu_cau))
-                        continue
-
-                    # Kiem tra so diem khu vuc khong giam
-                    new_region = _dem_diem_khu_vuc(trial)
-                    if new_region < init_region:
-                        swapped_pairs.add((plan_idx, ng, cur_nc, best_target.ma_nhu_cau))
-                        continue
-
-                    # Kiem tra so diem giao khong giam
-                    new_points_count = _dem_diem_giao(trial)
-                    if new_points_count < init_points:
-                        swapped_pairs.add((plan_idx, ng, cur_nc, best_target.ma_nhu_cau))
-                        continue
-
-                    # Kiem tra tong lit khong doi
-                    new_delivered = _tinh_delivered(trial)
-                    new_total = sum(new_delivered.values())
-                    if abs(new_total - init_total_lit) > 1:
-                        swapped_pairs.add((plan_idx, ng, cur_nc, best_target.ma_nhu_cau))
-                        continue
-
-                    if _diem_phuong_an(trial, data) <= _diem_phuong_an(chosen, data):
-                        swapped_pairs.add((plan_idx, ng, cur_nc, best_target.ma_nhu_cau))
-                        continue
-
-                    chosen = trial
-                    swapped_pairs.add((plan_idx, ng, cur_nc, best_target.ma_nhu_cau))
-                    total_swaps += 1
-                    found = True
-                    break
-
-        if not found:
-            break
-
-    d = _tinh_delivered(chosen)
-    mn = _min_ngay_delivered(d)
-    final_region = _dem_diem_khu_vuc(chosen)
-    final_points = _dem_diem_giao(chosen)
-    mn_str = f'{mn:.2f}' if mn is not None else 'N/A'
-    print(f'Can bang ngay: hoan doi {total_swaps} ngan, '
-          f'ngay thap nhat {mn_str}, '
-          f'diem khu vuc {init_region}->{final_region}, '
-          f'diem giao {init_points}->{final_points}.', flush=True)
-    return chosen
-
-
-def _dieu_chinh_cung_chuyen(selected, data):
-    """Cong doan cuoi: trong cung 1 chuyen, chuyen ngan tu CH ngay cao sang CH ngay thap.
-
-    Neu cung 1 chuyen giao cho ca CH ngay cao va CH ngay thap,
-    va CH thap con thieu mat hang do (remaining >= dung tich ngan),
-    thi doi dich den cua ngan tu CH cao sang CH thap.
-    """
-    all_needs = {n.ma_nhu_cau: n for n in data['nhu_cau']}
-    luong_ban = data.get('luong_ban_moi_ngay', {})
-    so_ngay_truoc = {n.ma_nhu_cau: data['so_ngay_ban_duoc'].get(n.ma_nhu_cau)
-                     for n in data['nhu_cau']}
-    if not luong_ban:
-        return selected
-
-    chosen = list(selected)
-
-    def _tinh_delivered(plans):
-        d = defaultdict(int)
-        for plan in plans:
-            for alloc in plan.phan_bo_ngan.values():
-                d[alloc['ma_nhu_cau']] += alloc['so_luong']
-        return d
-
-    def _remaining(plans):
-        r = {n.ma_nhu_cau: n.so_luong for n in data['nhu_cau']}
-        for plan in plans:
-            for alloc in plan.phan_bo_ngan.values():
-                r[alloc['ma_nhu_cau']] -= alloc['so_luong']
-        return r
-
-    def _ngay_sau(ma_nhu_cau, delivered_map):
-        before = so_ngay_truoc.get(ma_nhu_cau)
-        need = all_needs[ma_nhu_cau]
-        key = (need.ma_diem_den.upper(), need.mat_hang)
-        rate = luong_ban.get(key)
-        if before is None or rate is None or rate <= 0:
-            return None
-        return before + delivered_map.get(ma_nhu_cau, 0) / rate
-
-    total_moves = 0
-    delivered = _tinh_delivered(chosen)
-    remain = _remaining(chosen)
-
-    # Tinh ngay sau giao
-    ngay_map = {}
-    for nc in delivered:
-        if delivered[nc] > 0:
-            d = _ngay_sau(nc, delivered)
-            if d is not None:
-                ngay_map[nc] = d
-    for n in data['nhu_cau']:
-        if n.ma_nhu_cau not in ngay_map:
-            d = _ngay_sau(n.ma_nhu_cau, delivered)
-            if d is not None:
-                ngay_map[n.ma_nhu_cau] = d
-
-    # Duyet 1 luot qua tat ca chuyen
-    for plan_idx, plan in enumerate(chosen):
-        # Thu thap thong tin ngan CH trong chuyen nay
-        ngan_info = []
-        for ng, alloc in plan.phan_bo_ngan.items():
-            day = ngay_map.get(alloc['ma_nhu_cau'])
-            if day is not None and alloc['ma_diem_den'].upper().startswith('CH'):
-                ngan_info.append((day, ng, alloc))
-
-        if len(ngan_info) < 2:
-            continue
-
-        # Sap xep ngay giam dan
-        ngan_info.sort(reverse=True)
-
-        for day_high, ng_high, alloc_high in ngan_info:
-            # Tim CH ngay thap trong cung chuyen co nhu cau cung mat hang
-            for day_low, ng_low, alloc_low in ngan_info:
-                if day_low >= day_high - 0.5:
-                    continue  # chenh lech qua nho
-                # Tim nhu cau tai diem thap cung mat hang voi ngan cao
-                target_need = None
-                for need in data['nhu_cau']:
-                    if need.ma_diem_den == alloc_low['ma_diem_den'] and \
-                       need.mat_hang == alloc_high['mat_hang'] and \
-                       remain.get(need.ma_nhu_cau, 0) + 1e-6 >= alloc_high['so_luong'] and \
-                       kho_duoc_cap(plan.chuyen.kho, need):
-                        target_need = need
-                        break
-
-                if target_need is None:
-                    continue
-
-                # Xay dung plan moi
-                cap = alloc_high['so_luong']
-                new_allocations = dict(plan.phan_bo_ngan)
-                new_allocations[ng_high] = dict(
-                    ma_nhu_cau=target_need.ma_nhu_cau,
-                    ma_diem_den=target_need.ma_diem_den,
-                    mat_hang=target_need.mat_hang,
-                    so_luong=cap)
-
-                new_pts_set = {a['ma_diem_den'] for a in new_allocations.values()}
-                if len(new_pts_set) > MAX_DIEM_MOI_CHUYEN:
-                    continue
-                if len(new_pts_set) > 1 and _c1_cam_ghep(plan.chuyen, new_pts_set, data):
-                    continue
-
-                new_pts = tuple(sorted(new_pts_set,
-                    key=lambda p: (lay_cu_ly(plan.chuyen.kho, p, data), p)))
-                new_plan = PhuongAn(
-                    plan.chuyen,
-                    tuple(sorted({a['ma_nhu_cau'] for a in new_allocations.values()})),
-                    new_pts, new_allocations,
-                    sum(a['so_luong'] for a in new_allocations.values()),
-                    lay_cu_ly(plan.chuyen.kho, new_pts[-1], data))
-
-                trial = chosen.copy()
-                trial[plan_idx] = new_plan
-
-                try:
-                    kiem_tra_ket_qua(trial, data)
-                except DuLieuLoi:
-                    continue
-
-                if _diem_phuong_an(trial, data) <= _diem_phuong_an(chosen, data):
-                    continue
-
-                chosen = trial
-                remain[alloc_high['ma_nhu_cau']] += cap
-                remain[target_need.ma_nhu_cau] -= cap
-                total_moves += 1
-                break  # chuyen tiep ngan khac trong chuyen nay
-
-    print(f'Dieu chinh cung chuyen: chuyen {total_moves} ngan.', flush=True)
+    if total_added:
+        print(f'Lap day them {total_added} ngan trong: +{_vn(added_liters)} lit.', flush=True)
     return chosen
 
 
