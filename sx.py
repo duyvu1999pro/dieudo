@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 from itertools import combinations
 
@@ -81,7 +82,8 @@ CH_CHI_NHAN_LAI_XE_MOT_CHUYEN = frozenset(
 
 MAX_DIEM_MOI_CHUYEN = 3
 
-GIOI_HAN_CHUYEN_1 = 70.0
+GIOI_HAN_CHUYEN_1 = 70.0  # xe chay 2 chuyen: chuyen 1 phai duoi muc nay (km); chon 40/70 tren menu
+LUA_CHON_CHUYEN_1 = (70.0, 40.0)
 
 GIOI_HAN_CHUYEN_2 = 150.0
 
@@ -226,8 +228,13 @@ def _doc_bang(path, sheet=None, required_headers=(), header_row=None):
     finally:
         wb.close()
 
+@lru_cache(maxsize=512)
+def _khoa_cot_ten(name):
+    """_khoa_cot cho ten cot co dinh trong code (chuoi hang), nho ket qua de khoi chay regex moi lan."""
+    return _khoa_cot(name)
+
 def _cot(d, name, default=None):
-    return d.get(_khoa_cot(name), default)
+    return d.get(_khoa_cot_ten(name), default)
 
 def _doc_pts(path):
     wb = load_workbook(path, read_only=True, data_only=True)
@@ -505,8 +512,13 @@ def tai_du_lieu():
         'luong_ban_moi_ngay': _doc_luong_ban_moi_ngay(FILES['nhu_cau'], nhu_cau),
     }
 
+@lru_cache(maxsize=None)
 def _khoa_cu_ly(kho, ma_diem):
-    """Chi chuan hoa khoa tra cu ly; giu dau va dia diem trong ngoac."""
+    """Chi chuan hoa khoa tra cu ly; giu dau va dia diem trong ngoac.
+
+    Ham thuan (chi phu thuoc hai chuoi vao) va duoc goi hang tram nghin lan trong luc toi uu
+    (lay_cu_ly, kho_duoc_cap, kiem_tra_ket_qua...), nen ket qua duoc nho lai (lru_cache).
+    """
     def clean(value):
         text = ' '.join(unicodedata.normalize('NFC', _chuoi(value)).casefold().split())
         return re.sub(r'\s*([()])\s*', r'\1', text)
@@ -732,7 +744,16 @@ def khop_khu_vuc(bien_so, ma_diem, data):
     region = _chuoi(_cot(_tra_vi_tri(ma_diem, data), 'Tên cũ'))
     if not region:
         raise DuLieuLoi(f'Diem {ma_diem}: thieu Ten cu de doi chieu khu vuc uu tien')
+    return _khop_khu_vuc_thuan(priority, region, ma_diem)
 
+
+@lru_cache(maxsize=None)
+def _khop_khu_vuc_thuan(priority, region, ma_diem):
+    """Phan thuan tuy cua khop_khu_vuc (chi phu thuoc ba chuoi): chuan hoa + so khop.
+
+    Truoc day moi lan goi mat ~50 micro giay va duoc goi hang chuc nghin lan; nho ket qua theo
+    (khu vuc uu tien cua xe, Ten cu cua diem, ma diem) de khoi tinh lai.
+    """
     def normalized(text):
         text = unicodedata.normalize('NFD', text.casefold()).replace('đ', 'd')
         return ' '.join(''.join(c for c in text if not unicodedata.combining(c)).split())
@@ -786,6 +807,10 @@ def kiem_tra_ket_qua(selected, data):
         bytrip[trip]=p
         if len(set(p.diem_giao)) > MAX_DIEM_MOI_CHUYEN:
             raise DuLieuLoi(f'Qua {MAX_DIEM_MOI_CHUYEN} diem {trip}')
+        if len(set(p.diem_giao)) == 3 and any(
+                a['ma_nhu_cau'] in (data.get('nhu_cau_phu_ids') or ())
+                for a in p.phan_bo_ngan.values()):
+            raise DuLieuLoi(f'Chuyen ghep 3 diem chi duoc giao nhu cau chinh, khong duoc co nhu cau phu {trip}')
         if len(set(p.diem_giao)) > 1 and _c1_cam_ghep(p.chuyen, p.diem_giao, data):
             raise DuLieuLoi(f'Chuyen 1 >60km khong duoc ghep {trip}')
         if not duoc_ghep_nhom(p.diem_giao, data):
@@ -1413,13 +1438,19 @@ def _ghi_tong_hop(book, selected, data):
     for text in [
         'Các kết quả tính từ phương án cuối cùng; không đồng nghĩa tất cả tiêu chí đã được chứng minh tối ưu.',
         'Khách: mỗi nhu cầu–mặt hàng có giao hàng được tính 1. Cự ly: kho đến điểm xa nhất mỗi chuyến. Max: giá trị tối đa lý thuyết từ dữ liệu đầu vào.',
-        'Cân bằng: tách nhu cầu không có chuyến phù hợp; chuyển ngăn theo dãy ngày tăng dần. Không bảo đảm tối ưu toàn cục.',
+        'Cân bằng theo mốc 1,5 / 2 / 3 / 4 / 5 ngày; hạn chế cấp thêm trên 8 ngày cả chính và phụ. Không bảo đảm tối ưu toàn cục.',
     ]:
         n = sheet.max_row + 1
         sheet.merge_cells(start_row=n, start_column=1, end_row=n, end_column=6)
         sheet.cell(n, 1, text).alignment = Alignment(wrap_text=True, vertical='center')
         sheet.cell(n, 1).font = Font(italic=True, size=10, color='595959')
         sheet.row_dimensions[n].height = 30
+    sheet.append([])
+    sheet.append(['CÂN BẰNG THEO MỐC NGÀY'])
+    balance_values = _chi_so_can_bang(selected, data)
+    for label, value in zip([f'Tổng thiếu đến {t:g} ngày (nhu cầu chính)' for t in MOC_CAN_BANG_NGAY]
+                            + ['Tổng ngày tăng vượt mốc 8 / tồn trước giao (chính + phụ)'], balance_values):
+        sheet.append([None, label, value, 'ngày', 'Ít nhất'])
     _ghi_ton_pvo(sheet, selected, data)
     for col, width in enumerate([16, 54, 23, 24, 23, 18], 1):
         sheet.column_dimensions[get_column_letter(col)].width = width
@@ -1578,6 +1609,23 @@ def _dem_lai_xe_dung_khu_vuc(selected, data):
         matching[driver] = matching.get(driver, False) or matches
     return sum(matching.values())
 
+def _ngan_hop_le_cua_chuyen(trip, need, data):
+    """([(ngan, dung_tich)], cu_ly_km): cac ngan cua xe trong chuyen co the do cho nhu cau.
+
+    Rang buoc cung dung chung cho mo hinh MILP va cho kiem tra 'nhu cau khong co chuyen'. Rong neu
+    kho khong cap, xe/lai xe khong duoc giao, chuyen 2 qua xa, hoac khong ngan nao vua (<= nhu cau).
+    """
+    if not kho_duoc_cap(trip.kho, need) or not duoc_giao_diem(trip.bien_so, need.ma_diem_den, trip.lai_xe, data):
+        return (), None
+    km = lay_cu_ly(trip.kho, need.ma_diem_den, data)
+    if trip.so_chuyen == 2 and km >= GIOI_HAN_CHUYEN_2:
+        return (), None
+    xe = data['xe'][trip.bien_so]
+    maximum = need.so_luong
+    return [(ng, cap) for ng, cap in xe.cac_ngan.items() if cap <= maximum
+            and (not xe.mat_hang_ngan or ng not in xe.mat_hang_ngan or need.mat_hang in xe.mat_hang_ngan[ng])], km
+
+
 def _tao_mo_hinh(data):
     """Exact compartment-assignment formulation of the existing hard constraints."""
     varlo, varhi, integral = [], [], []
@@ -1591,16 +1639,8 @@ def _tao_mo_hinh(data):
     assignments = {}
     distance = {}
     for ti, trip in enumerate(trips):
-        xe = data['xe'][trip.bien_so]
         for ni, need in enumerate(data['nhu_cau']):
-            if not kho_duoc_cap(trip.kho, need) or not duoc_giao_diem(trip.bien_so, need.ma_diem_den, trip.lai_xe, data):
-                continue
-            km = lay_cu_ly(trip.kho, need.ma_diem_den, data)
-            if trip.so_chuyen == 2 and km >= GIOI_HAN_CHUYEN_2:
-                continue
-            maximum = need.so_luong
-            eligible = [(ng, cap) for ng,cap in xe.cac_ngan.items() if cap <= maximum
-                        and (not xe.mat_hang_ngan or ng not in xe.mat_hang_ngan or need.mat_hang in xe.mat_hang_ngan[ng])]
+            eligible, km = _ngan_hop_le_cua_chuyen(trip, need, data)
             for ng, cap in eligible:
                 j = var()
                 assignments[j] = (ti, ni, ng, cap)
@@ -1633,6 +1673,12 @@ def _tao_mo_hinh(data):
             coeffs.update(dict.fromkeys(customers, 1))
             coeffs[used] = -1
             row(coeffs, a=0)
+    # A 3-point trip may serve only main demand, including all its compartments.
+    # needtrip is true iff at least one compartment serves this demand.
+    phu_ids = data.get('nhu_cau_phu_ids') or frozenset()
+    for (ti, ni), served in needtrip.items():
+        if data['nhu_cau'][ni].ma_nhu_cau in phu_ids:
+            row({served: 1, tripletrip[ti]: 1}, b=1)
     # One stock constraint per product, shared by every PVO vehicle and trip.
     pvo_rows = defaultdict(dict)
     for j, (ti, ni, ng, cap) in assignments.items():
@@ -1916,17 +1962,25 @@ def _them_rang_buoc(model, coefficients, lower=-np.inf, upper=np.inf):
 
 
 def _nhu_cau_khong_co_chuyen(data, model=None):
-    """Only exclude needs with no eligible compartment, not merely unselected needs."""
+    """Only exclude needs with no eligible compartment, not merely unselected needs.
+
+    Dung chung bo loc _ngan_hop_le_cua_chuyen voi _tao_mo_hinh nen khong can dung ca mo hinh MILP
+    (truoc day tien trinh chinh dung mo hinh chi de tinh tap nay, roi tien trinh giai dung lai lan nua).
+    Tham so `model` chi con de tuong thich nguoc, khong dung.
+    """
     if 'nhu_cau_khong_co_chuyen' not in data:
-        model = _tao_mo_hinh(data) if model is None else model
         excluded = set()
         for need in data['nhu_cau']:
             if not need.ma_diem_den.upper().startswith('CH'):
                 continue
-            ids = model['quantities'][need.ma_nhu_cau]
-            eligible = any(_khoa_cu_ly(data['chuyen'][model['assignments'][j][0]].kho, '')[0] != 'pvo'
-                           or cap <= data['max_pvo'].get(need.mat_hang, 0)
-                           for j, cap in ids.items())
+            pvo_limit = data['max_pvo'].get(need.mat_hang, 0)
+            eligible = False
+            for trip in data['chuyen']:
+                compartments = _ngan_hop_le_cua_chuyen(trip, need, data)[0]
+                if compartments and (_khoa_cu_ly(trip.kho, '')[0] != 'pvo'
+                                     or any(cap <= pvo_limit for _, cap in compartments)):
+                    eligible = True
+                    break
             if not eligible:
                 excluded.add(need.ma_nhu_cau)
         data['nhu_cau_khong_co_chuyen'] = excluded
@@ -2234,10 +2288,17 @@ def _ap_khoa_vao_mo_hinh(model, data):
                 model['varhi'][j] = 0
 
 
+HIGHS_PRESOLVE_TOAN_MO_HINH_TOI_THIEU = 60.  # giay; xem _goi_bo_giai
+
+
 def _goi_bo_giai(model, objective, maximize, seconds, seed=None, bounds=None, partial=None, gap=0.0):
     """HiGHS co khoi tao khi runtime ho tro; SciPy milp la duong du phong."""
     lower, upper = bounds or (model['varlo'], model['varhi'])
     cost = -objective if maximize else objective
+    # Presolve cua HiGHS tren TOAN mo hinh (bounds is None) mat ~10-25 s va khong kiem tra time_limit:
+    # do thuc te time_limit=1 s van chay ~13 s, nuot quota cac buoc sau. Khi ngan sach ngan thi tat
+    # presolve de ton trong gioi han. Lan can (co bounds) da co nhieu bien co dinh nen presolve nhanh.
+    presolve = not (bounds is None and seconds < HIGHS_PRESOLVE_TOAN_MO_HINH_TOI_THIEU)
     if _highs_core is not None:
         try:
             cache = model.get('_solver_cache')
@@ -2247,6 +2308,7 @@ def _goi_bo_giai(model, objective, maximize, seconds, seed=None, bounds=None, pa
             h.setOptionValue('output_flag', False)
             h.setOptionValue('time_limit', float(seconds))
             h.setOptionValue('mip_rel_gap', float(gap))
+            h.setOptionValue('presolve', 'choose' if presolve else 'off')
             if reuse:
                 indices = np.arange(model['size'], dtype=np.int32)
                 updates = (h.changeColsCost(model['size'], indices, cost),
@@ -2285,7 +2347,7 @@ def _goi_bo_giai(model, objective, maximize, seconds, seed=None, bounds=None, pa
             print(f'Bo giai khoi tao khong san sang; dung scipy.milp ({type(error).__name__}).', flush=True)
     result = milp(cost, integrality=model['integral'], bounds=Bounds(lower, upper),
                   constraints=LinearConstraint(model['A'], model['lo'], model['hi']),
-                  options={'time_limit': max(.01, seconds), 'mip_rel_gap': float(gap)})
+                  options={'time_limit': max(.01, seconds), 'mip_rel_gap': float(gap), 'presolve': presolve})
     return {'x': result.x, 'optimal': result.status == 0, 'status': str(result.message),
             'gap': float(getattr(result, 'mip_gap', np.inf)),
             'bound': float(getattr(result, 'mip_dual_bound', np.nan))}
@@ -2333,12 +2395,12 @@ SO_TIEU_CHI_CHON = 5  # 5 tieu chi dau tren menu (gom luong nhu cau chinh)
 
 
 def _doc_phim():
-    """Cho den khi bam phim; tra ve 'up', 'down', 'enter', 'esc' hoac 'other'."""
+    """Cho den khi bam phim; tra ve 'up', 'down', 'left', 'right', 'enter', 'esc' hoac 'other'."""
     if os.name == 'nt':
         import msvcrt
         ch = msvcrt.getwch()
         if ch in ('\x00', '\xe0'):
-            return {'H': 'up', 'P': 'down'}.get(msvcrt.getwch(), 'other')
+            return {'H': 'up', 'P': 'down', 'K': 'left', 'M': 'right'}.get(msvcrt.getwch(), 'other')
         return {'\r': 'enter', '\n': 'enter', '\x1b': 'esc'}.get(ch, 'other')
     import select, termios, tty
     fd = sys.stdin.fileno()
@@ -2349,7 +2411,8 @@ def _doc_phim():
         if ch == b'\x1b':
             if select.select([sys.stdin], [], [], 0.05)[0]:
                 seq = os.read(fd, 2)
-                return {b'[A': 'up', b'[B': 'down', b'OA': 'up', b'OB': 'down'}.get(seq, 'other')
+                return {b'[A': 'up', b'[B': 'down', b'[D': 'left', b'[C': 'right',
+                        b'OA': 'up', b'OB': 'down', b'OD': 'left', b'OC': 'right'}.get(seq, 'other')
             return 'esc'
         return {b'\r': 'enter', b'\n': 'enter'}.get(ch, 'other')
     finally:
@@ -2383,55 +2446,81 @@ def _chon_thu_tu_uu_tien():
         return _thu_tu_uu_tien({'thu_tu_uu_tien': default})
     names = {0: 'Khach hang', 1: 'Lai xe quen cua hang', 2: 'Tong lit giao', 3: 'Khu vuc uu tien',
              I_LIT_CHINH: 'Lit nhu cau chinh (luon sau tong lit)'}
+    global GIOI_HAN_CHUYEN_1
     items = default[:SO_TIEU_CHI_CHON]
-    run = SO_TIEU_CHI_CHON          # vi tri nut CHAY
+    limit = SO_TIEU_CHI_CHON        # vi tri dong gioi han chuyen 1
+    run = limit + 1                 # vi tri nut CHAY
     cursor, held = run, False
     in_place = _bat_ve_tai_cho()
     drawn = 0  # so dong menu da in (de quay con tro len ghi de)
 
     def draw(hint=None):
         nonlocal drawn
-        # Phong cach toi gian: mau nhan, con tro, nen nhe cho dong dang chon (ky tu deu co trong font Consolas).
-        paint = (lambda code, text: f'\033[{code}m{text}\033[0m') if in_place else (lambda code, text: text)
-        accent, ok, dim, warn, pick = '1;38;5;45', '1;38;5;114', '38;5;244', '1;38;5;221', '48;5;236'
-        width = 44
-        lines = ['', '  ' + paint(accent, '\u25c6 Thu tu uu tien xep xe'), '  ' + paint(dim, '\u2500' * width)]
+        # Bang mau: 1 mau nhan (xanh ngoc) cho moi thu dang chon, xanh la chi cho nut chay,
+        # chu thuong trang nhat, thong tin phu xam. Nen xam dam = dong dang chon, nen xanh ngoc dam = dang doi cho.
+        accent, text, strong, muted, faint, go = '1;38;5;80', '38;5;252', '1;38;5;255', '38;5;244', '38;5;238', '1;38;5;114'
+        focus_bg, move_bg, width = '48;5;236', '48;5;23', 46
+
+        def row(parts, bg=None):
+            # parts: [(chu, ma mau)]; can le den width, to nen ca dong neu co bg
+            used = sum(len(t) for t, _ in parts)
+            parts = parts + [(' ' * max(0, width - used), '')]
+            if not in_place:
+                return '  ' + ''.join(t for t, _ in parts)
+            return '  ' + ''.join(f'\033[{";".join(c for c in (code, bg) if c)}m{t}\033[0m' if (code or bg) else t
+                                  for t, code in parts)
+
+        def keys(*pairs):
+            # chu thich phim: ten phim sang hon, mo ta xam
+            parts = []
+            for i, (key, desc) in enumerate(pairs):
+                parts += ([('  \u00b7  ', faint)] if i else []) + [(key, text), (' ' + desc, muted)]
+            return row(parts)
+
+        lines = ['', row([('\u25c6 ', accent), ('DIEU DO XE', strong), ('  \u00b7  chon uu tien truoc khi chay', muted)]), '',
+                 row([('THU TU UU TIEN', muted)])]
         for pos, k in enumerate(items):
             name, _, note = names[k].partition(' (')
-            note = note.rstrip(')')
-            label = f'{pos+1}   {name}'
+            note = note.rstrip(')').replace('luon ', '')
             if cursor == pos and held:
-                body = f'\u2195 {label}'.ljust(width - 10) + 'doi cho'
-                lines.append('  ' + paint(f'{warn};{pick}', (' ' + body).ljust(width)))
+                tag = 'dang doi cho'
+                lines.append(row([(' \u2195 ', accent), (f'{pos+1}  ', accent), (name.ljust(width - 6 - len(tag) - 1), strong),
+                                  (tag + ' ', accent)], move_bg))
             elif cursor == pos:
-                body = f'\u203a {label}'
-                tail = note.rjust(width - len(body) - 1) if note else ''
-                lines.append('  ' + paint(f'{accent};{pick}', (' ' + body).ljust(width - len(tail))) + paint(f'{dim};{pick}', tail))
+                lines.append(row([(' \u203a ', accent), (f'{pos+1}  ', accent), (name.ljust(width - 6 - len(note) - 1), strong),
+                                  (note + ' ' if note else '', muted)], focus_bg))
             else:
-                body = f'  {label}'
-                tail = note.rjust(width - len(body) - 1) if note else ''
-                lines.append('  ' + ' ' + body.ljust(width - 1 - len(tail)) + paint(dim, tail))
+                lines.append(row([('   ', ''), (f'{pos+1}  ', muted), (name.ljust(width - 6 - len(note) - 1), text),
+                                  (note + ' ' if note else '', muted)]))
+        lines += ['', row([('TUY CHON', muted)])]
+        label, value = 'Chuyen 1 (xe 2 chuyen) duoi', f'{GIOI_HAN_CHUYEN_1:g} km'
+        if cursor == limit:
+            lines.append(row([(' \u203a ', accent), (label.ljust(width - 3 - len(value) - 5), strong),
+                              ('\u2039 ', accent), (value, strong), (' \u203a ', accent)], focus_bg))
+        else:
+            lines.append(row([('   ', ''), (label.ljust(width - 3 - len(value) - 5), text),
+                              ('\u2039 ', faint), (value, strong), (' \u203a ', faint)]))
         lines.append('')
         if cursor == run:
-            lines.append('  ' + paint(f'{ok};{pick}', ' \u203a \u25cf Bat dau chay'.ljust(width)))
+            lines.append(row([(' \u203a ', go), ('\u25cf Bat dau chay', go)], focus_bg))
         else:
-            lines.append('  ' + paint(dim, '   \u25cb Bat dau chay'))
-        lines.append('  ' + paint(dim, '\u2500' * width))
-        if hint is None:
-            if cursor == run:
-                hint = 'enter chay  \u00b7  \u25b2 chon tieu chi de doi thu tu'
-            elif held:
-                hint = '\u25b2\u25bc doi cho  \u00b7  enter xong'
-            else:
-                hint = '\u25b2\u25bc di chuyen  \u00b7  enter chon de doi cho'
-            lines.append('  ' + paint(dim, hint))
+            lines.append(row([('   ', ''), ('\u25cb Bat dau chay', text)]))
+        lines.append(row([('\u2500' * width, faint)]))
+        if hint is not None:
+            lines.append(row([(hint, go)]))
+        elif cursor == run:
+            lines.append(keys(('enter', 'chay'), ('\u25b2', 'chon tieu chi de doi thu tu')))
+        elif cursor == limit:
+            lines.append(keys(('\u25c4 \u25ba', 'doi 40 / 70 km'), ('\u25b2\u25bc', 'di chuyen')))
+        elif held:
+            lines.append(keys(('\u25b2\u25bc', 'doi cho'), ('enter', 'xong')))
         else:
-            lines.append('  ' + paint(ok, hint))
+            lines.append(keys(('\u25b2\u25bc', 'di chuyen'), ('enter', 'chon de doi cho')))
         out = []
         if drawn and in_place:
             out.append(f'\033[{drawn}F')  # ve dau dong cua dong menu dau tien
-        for text in lines:
-            out.append(('\033[2K' if in_place else '') + text + '\n')
+        for line in lines:
+            out.append(('\033[2K' if in_place else '') + line + '\n')
         sys.stdout.write(''.join(out))
         sys.stdout.flush()
         drawn = len(lines)
@@ -2456,7 +2545,14 @@ def _chon_thu_tu_uu_tien():
         elif key == 'enter':
             if cursor == run:
                 break
+            if cursor == limit:
+                continue  # dong gioi han chuyen 1 doi bang mui ten trai/phai
             held = not held
+        elif key in ('left', 'right') and cursor == limit:
+            # Xoay vong: phai = muc tiep theo, trai = muc truoc; het dau nay thi quay ve dau kia
+            levels = sorted(LUA_CHON_CHUYEN_1)
+            i = levels.index(GIOI_HAN_CHUYEN_1) if GIOI_HAN_CHUYEN_1 in levels else 0
+            GIOI_HAN_CHUYEN_1 = levels[(i + (1 if key == 'right' else -1)) % len(levels)]
         elif key == 'esc':
             held = False
     draw('\u25cf Da chon \u00b7 dang chay...')
@@ -2657,13 +2753,8 @@ def _cai_thien_nhom_xe(model, data, incumbent, deadline, rounds=60, phase=4, pre
     return best
 
 
-def _goi_cp_sat(model, data, objective, maximize, seconds, seed, gap=0.0):
-    """CP-SAT cho cac buoc sau khi da khoa muc ngay; None neu khong san sang.
-
-    Khong lam tron cu ly hay rang buoc: chi doi sang met neu bieu dien chinh xac.
-    Moi nghiem van duoc kiem tra lai bang mo hinh goc.
-    """
-    started = time.monotonic()
+def _tao_cp_sat(model, data):
+    """Chuyen rang buoc MILP sang CP-SAT; dung chung cho toi uu va can bang."""
     try:
         bundled = str(ROOT / 'solver_lib')
         if (ROOT / 'solver_lib').is_dir() and bundled not in sys.path:
@@ -2671,43 +2762,92 @@ def _goi_cp_sat(model, data, objective, maximize, seconds, seed, gap=0.0):
         from ortools.sat.python import cp_model
     except (ImportError, OSError):
         return None
-    kmvars = set(model['tripkm'].values())
-    dayvars = {model['floor_var'], model['ceiling_var']}
-    if any(objective[j] for j in dayvars):
-        return None  # Day objectives need the continuous MILP model.
+    size = model['size']
+    kmvars = list(model['tripkm'].values())
+    dayvars = [model['floor_var'], model['ceiling_var']]
+    scales = np.ones(size); scales[kmvars] = 1000
+    is_day = np.zeros(size, dtype=bool); is_day[dayvars] = True
+    is_km = np.zeros(size, dtype=bool); is_km[kmvars] = True
+    # --- Phan dung mo hinh: vector hoa bang numpy, truoc day lap Python tung hang (~4 s / lan goi,
+    # tru thang vao quota cua buoc nen cac buoc cuoi thuong het gio ngay luc dung mo hinh). ---
+    lo_var = np.ceil(model['varlo']*scales - 1e-7)
+    hi_var = np.floor(model['varhi']*scales + 1e-7)
+    lo_var[is_day] = 0; hi_var[is_day] = 0          # bien ngay khong dung trong CP-SAT
+    if not (np.all(np.isfinite(lo_var)) and np.all(np.isfinite(hi_var))):
+        return None
     sat = cp_model.CpModel()
-    scales = np.ones(model['size']); scales[list(kmvars)] = 1000
-    variables = []
-    for j in range(model['size']):
-        if j in dayvars:
-            variables.append(sat.new_int_var(0, 0, f'unused_day{j}'))
-        else:
-            variables.append(sat.new_int_var(math.ceil(model['varlo'][j]*scales[j]-1e-7),
-                                            math.floor(model['varhi'][j]*scales[j]+1e-7), f'x{j}'))
+    variables = [sat.new_int_var(a, b, '') for a, b in zip(lo_var.astype(np.int64).tolist(),
+                                                           hi_var.astype(np.int64).tolist())]
     A = model['A'].tocsr()
-    for i in range(A.shape[0]):
-        ids = A.indices[A.indptr[i]:A.indptr[i+1]]
-        if any(int(j) in dayvars for j in ids):
+    nrows = A.shape[0]
+    cols = A.indices
+    row_of = np.repeat(np.arange(nrows), np.diff(A.indptr))
+    has_day = np.bincount(row_of, weights=is_day[cols], minlength=nrows) > 0     # hang co bien ngay: bo qua
+    has_km = np.bincount(row_of, weights=is_km[cols], minlength=nrows) > 0       # hang co bien cu ly: nhan 1000
+    multiplier = np.where(has_km, 1000.0, 1.0)
+    coefficients = A.data / scales[cols] * multiplier[row_of]
+    rounded = np.rint(coefficients)
+    if np.any((np.abs(coefficients - rounded) > 1e-7) & ~has_day[row_of]):
+        return None
+    has_lo, has_hi = np.isfinite(model['lo']), np.isfinite(model['hi'])
+    low = np.where(has_lo, np.ceil(model['lo']*multiplier - 1e-7), 0).astype(np.int64).tolist()
+    high = np.where(has_hi, np.floor(model['hi']*multiplier + 1e-7), 0).astype(np.int64).tolist()
+    pointer, index, weight = A.indptr.tolist(), cols.tolist(), rounded.astype(np.int64).tolist()
+    skip, with_lo, with_hi = has_day.tolist(), has_lo.tolist(), has_hi.tolist()
+    weighted_sum, add_linear = cp_model.LinearExpr.weighted_sum, sat.add_linear_constraint
+    for i in range(nrows):
+        if skip[i] or not (with_lo[i] or with_hi[i]):
             continue
-        multiplier = 1000 if any(int(j) in kmvars for j in ids) else 1
-        coefficients = A.data[A.indptr[i]:A.indptr[i+1]] / scales[ids] * multiplier
-        if np.any(np.abs(coefficients-np.rint(coefficients)) > 1e-7):
-            return None
-        expression = sum(int(round(c))*variables[int(j)] for j,c in zip(ids,coefficients))
-        if np.isfinite(model['lo'][i]): sat.add(expression >= math.ceil(model['lo'][i]*multiplier-1e-7))
-        if np.isfinite(model['hi'][i]): sat.add(expression <= math.floor(model['hi'][i]*multiplier+1e-7))
+        a, b = pointer[i], pointer[i+1]
+        if a == b:
+            if (with_lo[i] and low[i] > 0) or (with_hi[i] and high[i] < 0):
+                return None                     # hang rong khong the thoa: de bo giai khac xu ly
+            continue
+        expression = weighted_sum([variables[j] for j in index[a:b]], weight[a:b])
+        if with_lo[i] and with_hi[i]:
+            add_linear(expression, low[i], high[i])
+        elif with_lo[i]:
+            sat.add(expression >= low[i])
+        else:
+            sat.add(expression <= high[i])
     for ni, before, rate in model['store_info']:
-        quantity = sum(int(q)*variables[j] for j,q in model['quantities'][data['nhu_cau'][ni].ma_nhu_cau].items())
+        items = model['quantities'][data['nhu_cau'][ni].ma_nhu_cau]
+        quantity = weighted_sum([variables[j] for j in items], [int(q) for q in items.values()])
         sat.add(quantity >= max(0, math.ceil((model['varlo'][model['floor_var']]-before)*rate-1e-6)))
         sat.add(quantity <= math.floor((model['varhi'][model['ceiling_var']]-before)*rate+1e-6))
+    return sat, variables, scales, is_day
+
+
+def _goi_cp_sat(model, data, objective, maximize, seconds, seed, gap=0.0):
+    started = time.monotonic()
+    if any(objective[j] for j in (model['floor_var'], model['ceiling_var'])):
+        return None
+    built = _tao_cp_sat(model, data)
+    if built is None:
+        return None
+    from ortools.sat.python import cp_model
+    sat, variables, scales, is_day = built
+    weighted_sum = cp_model.LinearExpr.weighted_sum
+    size = model['size']
+    kmvars = list(model['tripkm'].values())
     multiplier = 1000 if any(objective[j] for j in kmvars) else 1
     coefficients = objective / scales * multiplier
     if np.any(np.abs(coefficients-np.rint(coefficients)) > 1e-7): return None
-    expression = sum(int(round(c))*variables[j] for j,c in enumerate(coefficients) if c)
+    nonzero = np.flatnonzero(coefficients)
+    expression = (weighted_sum([variables[j] for j in nonzero.tolist()],
+                               np.rint(coefficients[nonzero]).astype(np.int64).tolist())
+                  if nonzero.size else 0)
     if maximize: sat.maximize(expression)
     else: sat.minimize(expression)
-    for j,var in enumerate(variables):
-        if j not in dayvars: sat.add_hint(var, int(round(seed[j]*scales[j])))
+    hint = np.rint(np.asarray(seed, dtype=float)*scales).astype(np.int64)
+    hinted = np.flatnonzero(~is_day)
+    try:        # gan goi y hang loat (nhanh hon ~150 lan so voi add_hint tung bien)
+        sat.proto.solution_hint.vars.extend(hinted.tolist())
+        sat.proto.solution_hint.values.extend(hint[hinted].tolist())
+    except (AttributeError, TypeError, ValueError):
+        sat.clear_hints()
+        for j in hinted.tolist():
+            sat.add_hint(variables[j], int(hint[j]))
     remaining = seconds-(time.monotonic()-started)
     if remaining < .1: return {'x': None, 'optimal': False, 'gap': None}
     solver = cp_model.CpSolver()
@@ -2718,7 +2858,11 @@ def _goi_cp_sat(model, data, objective, maximize, seconds, seed, gap=0.0):
     status = solver.solve(sat)
     raw = None
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        raw = np.array([solver.value(v) for v in variables], dtype=float) / scales
+        try:
+            values = np.fromiter(solver.response_proto.solution, dtype=float, count=size)
+        except (AttributeError, TypeError, ValueError):
+            values = np.array([solver.value(v) for v in variables], dtype=float)
+        raw = values / scales
         raw[model['floor_var']] = model['varlo'][model['floor_var']]
         raw[model['ceiling_var']] = model['varhi'][model['ceiling_var']]
     bound = solver.best_objective_bound/multiplier if raw is not None else None
@@ -2923,19 +3067,34 @@ def toi_uu_dieu_do(data, seed_path=None, time_limit=THOI_GIAN_TOI_UU_TOI_DA, on_
     weights=[TIEU_CHI[k][3] for k in order]
     stats=[None]*n_steps;done=set();known=[None]*n_steps;spent=[0.]*n_steps;progress.update(order=order,stats=stats)  # known: (can, muc khoa luc tinh) de dung lai khi lam lai
     data['global_solver_statistics']=stats  # checkpoint luon mang ti le toi uu moi nhat
+    def khoa_mo_hinh(step):
+        # Mo hinh cua mot buoc: khoa cac muc uu tien truoc no theo nghiem tot nhat HIEN TAI.
+        m=dict(base);m.pop('_solver_cache',None)
+        m['varlo'],m['varhi']=base['varlo'].copy(),base['varhi'].copy()
+        _khoa_muc_da_dat(m,best,step)
+        return m
+    full_deadline = deadline
+    balance_reserve = max(0., (deadline-time.monotonic())*.35) if I_NGAY_THAP in order else 0.
+    deadline -= balance_reserve
     index=0;reopen_count=0
     while index<n_steps and deadline-time.monotonic()>.1:
         kind=order[index]
         objective,maximize=objectives[index]
-        model=dict(base);model.pop('_solver_cache',None)
-        model['varlo'],model['varhi']=base['varlo'].copy(),base['varhi'].copy()
-        _khoa_muc_da_dat(model,best,index)
+        model=khoa_mo_hinh(index)
         initial=[float(objectives[j][0]@best) for j in range(index)]
         value=float(objective@best);bound=bounds[index]
         proven=not np.any(objective) or (bound is not None and abs(value-bound)<1e-7)
         quota=(deadline-time.monotonic())*weights[index]/sum(weights[index:])
         stage_deadline=min(deadline,time.monotonic()+quota)
         gap=SAI_SO_LIT if kind in (I_TONG_LIT,I_LIT_CHINH) else 0.;exact=True
+        # Lam lai mot buoc da co can: cac muc truoc chi tot hon (khoa chat hon) nen can cu van dung.
+        # Nghiem hien tai da cham can do (trong sai so cua buoc) thi khong can giai lai.
+        old=known[index]
+        if not proven and old is not None and all(
+                (a>=b-1e-7) if objectives[j][1] else (a<=b+1e-7) for j,(a,b) in enumerate(zip(initial,old[1]))):
+            tolerance=gap*max(1.,abs(value))+1e-6
+            if (value>=old[0]-tolerance) if maximize else (value<=old[0]+tolerance):
+                proven=True;exact=abs(value-old[0])<=1e-6
         name=labels[index]+(' (lam lai)' if index in done else '')
         step_started=time.monotonic()
         progress['index']=index
@@ -2958,7 +3117,11 @@ def toi_uu_dieu_do(data, seed_path=None, time_limit=THOI_GIAN_TOI_UU_TOI_DA, on_
             else:
                 if index>=1 and stage_deadline-time.monotonic()>.2:
                     local_deadline=min(stage_deadline,time.monotonic()+quota*.25)
+                    best_truoc=best
                     accept(_cai_thien_nhom_xe(model,data,best,local_deadline,phase=kind+1,on_improvement=accept,pos=index))
+                    # LNS co the nang cac muc uu tien TRUOC (vd. so khach). Neu giu khoa cu thi bo giai tim
+                    # nghiem it khach hon, bi accept() loai va ca luot giai bi bo phi: khoa lai theo nghiem moi.
+                    if best is not best_truoc:model=khoa_mo_hinh(index)
                 seconds=stage_deadline-time.monotonic()
                 if seconds>.1:
                     result=_goi_cp_sat(model,data,objective,maximize,seconds,best,gap) if kind in (I_LAI_XE, I_KHU_VUC, 6, 7, 8, I_GHEP_3, I_LIT_CHINH) else None
@@ -2994,6 +3157,14 @@ def toi_uu_dieu_do(data, seed_path=None, time_limit=THOI_GIAN_TOI_UU_TOI_DA, on_
             index=reopened+1
         else:
             index+=1
+    if balance_reserve > 0 and full_deadline-time.monotonic() > 1:
+        show('Can bang theo moc ngay')
+        def save_balanced(candidate):
+            nonlocal best
+            best = candidate
+            if on_incumbent is not None:
+                on_incumbent(base['extract'](best), data, False)
+        best = _can_bang_theo_moc(base, data, best, full_deadline, save_balanced)
     for i,(objective,_) in enumerate(objectives):
         actual=float(objective@best)
         if stats[i] is None:stats[i]=dict(objective=labels[i],kind=order[i],value=actual,proven_optimal=False,gap=None,bound=None)
@@ -3033,6 +3204,8 @@ def _ly_do_diem_chua_xep(point, needs, selected, data, plans=None):
 
 def _worker_toi_uu(data, seed_path, seconds, checkpoint):
     """Tien trinh rieng de bo giai khong the giu ung dung qua han."""
+    global GIOI_HAN_CHUYEN_1
+    GIOI_HAN_CHUYEN_1 = data.get('gioi_han_chuyen_1', GIOI_HAN_CHUYEN_1)  # tien trinh moi khong mang theo lua chon menu
     def save(selected, current_data, final):
         payload = {'final': final,
                    'incomplete': current_data.get('solver_incomplete',True),
@@ -3130,6 +3303,8 @@ def main():
     parser.add_argument('--output-dir', type=Path, default=OUT)
     parser.add_argument('--seed', type=Path, default=None, help='File ket qua cu de khoi tao; mac dinh dung output cu.')
     parser.add_argument('--time-limit', type=float, default=THOI_GIAN_TOI_UU_TOI_DA, help=f'Ngan sach ca lan chay, gom doc/xuat file; mac dinh {THOI_GIAN_TOI_UU_TOI_DA} giay.')
+    parser.add_argument('--gioi-han-chuyen-1', type=float, choices=LUA_CHON_CHUYEN_1, default=None,
+                        help='Xe chay 2 chuyen: chuyen 1 phai duoi so km nay (40 hoac 70; mac dinh 70).')
     parser.add_argument('--khong-hoi', action='store_true', help='Khong hien menu chon thu tu uu tien; dung thu tu mac dinh.')
     parser.add_argument('--min-main-liters', type=float, default=0,
                         help='Luong nhu cau chinh toi thieu; mac dinh 0, khong ap muc san.')
@@ -3141,6 +3316,9 @@ def main():
     files = {key: args.data_dir / path.relative_to(ROOT) for key,path in FILES.items()}
     FILES = files
     OUT = args.output_dir
+    global GIOI_HAN_CHUYEN_1
+    if args.gioi_han_chuyen_1 is not None:
+        GIOI_HAN_CHUYEN_1 = args.gioi_han_chuyen_1
     thu_tu = THU_TU_MAC_DINH.copy() if args.khong_hoi else _chon_thu_tu_uu_tien()
     run_started = time.monotonic()  # tinh thoi gian chay sau khi nguoi dung chon xong
     data = tai_du_lieu()
@@ -3155,8 +3333,10 @@ def main():
     n_phu = len(data.get('nhu_cau_phu_ids') or ())
     print(f"Du lieu: {len(data['nhu_cau'])-n_phu} nhu cau chinh + {n_phu} phu, {len(data['xe'])} xe / {len(data['chuyen'])} chuyen"
           + (f'; bo {len(excluded)} nhu cau khong co chuyen/ngan phu hop' if excluded else '')
-          + (f'; nhu cau chinh toi thieu {_vn(args.min_main_liters)} lit' if args.min_main_liters > 0 else '') + '.', flush=True)
+          + (f'; nhu cau chinh toi thieu {_vn(args.min_main_liters)} lit' if args.min_main_liters > 0 else '')
+          + f'; chuyen 1 (xe 2 chuyen) duoi {GIOI_HAN_CHUYEN_1:g} km.', flush=True)
     data['run_started'] = run_started
+    data['gioi_han_chuyen_1'] = GIOI_HAN_CHUYEN_1
     data['time_limit_total'] = args.time_limit
     seed_path = args.seed or args.output_dir / 'CHI_TIET_DIEU_DO.xlsx'
     if Path(seed_path).is_file():
@@ -3224,7 +3404,12 @@ def _in_bang_tieu_chi(selected, data):
 def _diem_phuong_an(selected, data):
     """Diem 10 tieu chi theo thu tu nguoi dung chon (chi tieu chi dang bat); so sanh tu dien."""
     goc = _diem_phuong_an_goc(selected, data)
-    return tuple(goc[i] for i in _thu_tu_uu_tien(data))
+    result = []
+    for i in _thu_tu_uu_tien(data):
+        result.append(goc[i])
+        if i == I_NGAY_THAP:
+            result.extend(-v for v in _chi_so_can_bang(selected, data))
+    return tuple(result)
 
 
 def _diem_phuong_an_goc(selected, data):
@@ -3418,6 +3603,153 @@ def _tinh_ngay_sau_nhap(selected, data):
             delivered[(allocation['ma_diem_den'].upper(),allocation['mat_hang'])] += allocation['so_luong']
     return {key:f"{before[key]+liters/data['luong_ban_moi_ngay'][key]:.2f}".replace('.',',')
             for key,liters in delivered.items() if key[0].startswith('CH')}
+
+
+MOC_CAN_BANG_NGAY = (1.5, 2., 3., 4., 5.)
+MOC_HAN_CHE_NGAY_CAO = 8.
+
+
+def _cac_ngay_can_bang(selected, data):
+    delivered = defaultdict(int)
+    for plan in selected:
+        for allocation in plan.phan_bo_ngan.values():
+            delivered[allocation['ma_nhu_cau']] += allocation['so_luong']
+    excluded = _nhu_cau_khong_co_chuyen(data)
+    auxiliary = data.get('nhu_cau_phu_ids', ())
+    for need in data['nhu_cau']:
+        if not need.ma_diem_den.upper().startswith('CH') or need.ma_nhu_cau in excluded:
+            continue
+        before = data['so_ngay_ban_duoc'][need.ma_nhu_cau]
+        rate = data['luong_ban_moi_ngay'][(need.ma_diem_den.upper(), need.mat_hang)]
+        yield need, before, before + delivered[need.ma_nhu_cau]/rate, need.ma_nhu_cau in auxiliary
+
+
+def _chi_so_can_bang(selected, data):
+    """So cang nho cang tot; khong bo nhu cau chinh chua duoc giao."""
+    rows = list(_cac_ngay_can_bang(selected, data))
+    return tuple(round(sum(max(0., threshold-after) for _, _, after, aux in rows if not aux), 6)
+                 for threshold in MOC_CAN_BANG_NGAY) + (
+        round(sum(max(0., after-max(MOC_HAN_CHE_NGAY_CAO, before))
+                  for _, before, after, _ in rows), 6),)
+
+
+def _can_bang_theo_moc(base, data, seed, deadline, on_improvement=None):
+    """Khoa cac uu tien truoc ngay; giam thieu theo moc trong ngan sach con lai.
+
+    Ngay tim kiem co do phan giai 1e-6; moi nghiem duoc cham va kiem tra lai
+    bang du lieu goc. Het gio/khong co CP-SAT thi giu nghiem dang co.
+    """
+    order = _thu_tu_uu_tien(data)
+    if I_NGAY_THAP not in order or deadline-time.monotonic() < 1:
+        return seed
+    model = dict(base)
+    model['varlo'], model['varhi'] = base['varlo'].copy(), base['varhi'].copy()
+    preceding = order[:order.index(I_NGAY_THAP)]
+    original = _diem_phuong_an_goc(base['extract'](seed), data)
+    for index in preceding:
+        vector, _ = _cac_muc_uu_tien_goc(base)[index]
+        value = float(vector@seed)
+        _them_rang_buoc(model, vector, lower=value-1e-7, upper=value+1e-7)
+    model['varlo'][model['floor_var']] = max(model['varlo'][model['floor_var']], seed[base['floor_var']]-1e-8)
+    model['varhi'][model['ceiling_var']] = min(model['varhi'][model['ceiling_var']], seed[base['ceiling_var']]+1e-8)
+    built = _tao_cp_sat(model, data)
+    if built is None:
+        _bao_cao(data, log='Bo qua can bang theo moc: CP-SAT khong san sang; giu phuong an da co.')
+        return seed
+    from ortools.sat.python import cp_model
+    sat, variables, scales, is_day = built
+    precision = 1_000_000
+    meta = []
+    for need, before, _, auxiliary in _cac_ngay_can_bang(base['extract'](seed), data):
+        rate = data['luong_ban_moi_ngay'][(need.ma_diem_den.upper(), need.mat_hang)]
+        rate_int = round(rate*1_000_000)
+        if rate_int <= 0 or abs(rate_int/1_000_000-rate) > 1e-8:
+            _bao_cao(data, log='Bo qua can bang theo moc: luong ban/ngay can do chinh xac cao hon; giu phuong an da co.')
+            return seed
+        items = model['quantities'][need.ma_nhu_cau]
+        # Qty variable bounds avoid overflow from the sum of all alternative assignments.
+        quantity = sat.new_int_var(0, math.floor(need.so_luong+1e-8), 'lit_can_bang')
+        sat.add(quantity == sum(int(q)*variables[j] for j, q in items.items()))
+        if need.so_luong*precision*1_000_000 >= 2**62:
+            _bao_cao(data, log='Bo qua can bang theo moc: nhu cau qua lon cho do chinh xac ngay; giu phuong an da co.')
+            return seed
+        upper = math.ceil((before+need.so_luong/rate+1)*precision)
+        added = sat.new_int_var(0, upper, 'ngay_tang')
+        sat.add_division_equality(added, quantity*precision*1_000_000, rate_int)
+        day = sat.new_int_var(0, upper, 'ngay_sau_giao')
+        sat.add(day == round(before*precision)+added)
+        meta.append((need, before, rate_int, items, auxiliary, quantity, added, day))
+    if not any(not row[4] for row in meta):
+        return seed
+    stages = []
+    for threshold in MOC_CAN_BANG_NGAY:
+        terms = []
+        for need, before, rate_int, items, auxiliary, quantity, added, day in meta:
+            if auxiliary:
+                continue
+            deficit = sat.new_int_var(0, round(threshold*precision), 'thieu_ngay')
+            sat.add(deficit >= round(threshold*precision)-day)
+            terms.append(deficit)
+        stages.append((f'Thieu den {threshold:g} ngay', sum(terms)))
+    excess_terms = []
+    for need, before, rate_int, items, auxiliary, quantity, added, day in meta:
+        excess = sat.new_int_var(0, math.ceil((before+need.so_luong/(rate_int/1e6)+1)*precision), 'du_ngay')
+        sat.add(excess >= day-round(max(MOC_HAN_CHE_NGAY_CAO, before)*precision))
+        excess_terms.append(excess)
+    stages.append(('Han che cap them tren 8 ngay (ca chinh va phu)', sum(excess_terms)))
+    best = seed
+    best_balance = _chi_so_can_bang(base['extract'](best), data)
+    for step, (label, objective) in enumerate(stages):
+        remaining = deadline-time.monotonic()
+        if remaining < .5:
+            break
+        _bao_cao(data, log=f'Can bang moc {step+1}/{len(stages)}: {label}...')
+        sat.clear_hints()
+        day_values = []
+        for j, variable in enumerate(variables):
+            if not is_day[j]:
+                sat.add_hint(variable, int(round(best[j]*scales[j])))
+        for need, before, rate_int, items, auxiliary, quantity, added, day in meta:
+            liters = round(sum(q*best[j] for j, q in items.items()))
+            increase = liters*precision*1_000_000//rate_int
+            after = round(before*precision)+increase
+            sat.add_hint(quantity, liters); sat.add_hint(added, increase); sat.add_hint(day, after)
+            day_values.append((before, after, auxiliary))
+        incumbent = (sum(max(0, round(MOC_CAN_BANG_NGAY[step]*precision)-after)
+                         for _, after, auxiliary in day_values if not auxiliary)
+                     if step < len(MOC_CAN_BANG_NGAY) else
+                     sum(max(0, after-round(max(MOC_HAN_CHE_NGAY_CAO, before)*precision))
+                         for before, after, _ in day_values))
+        sat.add(objective <= incumbent)
+        sat.minimize(objective)
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = max(.01, (deadline-time.monotonic())/(len(stages)-step))
+        solver.parameters.num_workers = min(8, max(1, os.cpu_count() or 1))
+        solver.parameters.random_seed = 17
+        solver.parameters.cp_model_presolve = False
+        status = solver.solve(sat)
+        accepted = False
+        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            raw = np.array([solver.value(v) for v in variables], dtype=float)/scales
+            raw[model['floor_var']] = model['varlo'][model['floor_var']]
+            raw[model['ceiling_var']] = model['varhi'][model['ceiling_var']]
+            candidate = _chuan_hoa_nghiem(raw, model, data)
+            if candidate is not None:
+                plans = model['extract'](candidate)
+                score = _diem_phuong_an_goc(plans, data)
+                balance = _chi_so_can_bang(plans, data)
+                same_priorities = all(abs(score[i]-original[i]) < 1e-6 for i in preceding)
+                if same_priorities and balance < best_balance:
+                    best, best_balance = candidate, balance
+                    incumbent = solver.value(objective)
+                    accepted = True
+                    if on_improvement is not None:
+                        on_improvement(best)
+        sat.add(objective <= incumbent)
+        _bao_cao(data, log=f'Xong moc {step+1}/{len(stages)}: '
+                  + ('da cai thien' if accepted else 'giu phuong an da co')
+                  + '; chua ket luan toi uu toan bo can bang.')
+    return best
 
 
 if __name__ == '__main__':
